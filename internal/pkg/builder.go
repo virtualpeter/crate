@@ -9,15 +9,25 @@ import (
 
 // BuildConfig contains configuration for building a package
 type BuildConfig struct {
-	InputDir        string
+	InputDir        string // Input directory (mutually exclusive with BinaryFile)
+	BinaryFile      string // Binary file path (mutually exclusive with InputDir)
+	BinaryPath      string // Install path for binary relative to InstallLocation (only used with BinaryFile)
 	OutputPath      string
 	Identifier      string
 	Version         string
 	InstallLocation string
 }
 
-// Build creates a macOS .pkg file from a directory
+// Build creates a macOS .pkg file from a directory or binary file
 func Build(config BuildConfig) error {
+	// Validate configuration
+	if config.InputDir == "" && config.BinaryFile == "" {
+		return fmt.Errorf("either InputDir or BinaryFile must be specified")
+	}
+	if config.InputDir != "" && config.BinaryFile != "" {
+		return fmt.Errorf("InputDir and BinaryFile are mutually exclusive")
+	}
+
 	// Create temporary directory for package contents
 	tmpDir, err := os.MkdirTemp("", "crate-pkg-*")
 	if err != nil {
@@ -25,11 +35,21 @@ func Build(config BuildConfig) error {
 	}
 	defer os.RemoveAll(tmpDir)
 
-	pkgRoot := filepath.Join(tmpDir, "pkgroot")
-
-	// Copy input directory to pkgroot
-	if err := copyDirectory(config.InputDir, pkgRoot); err != nil {
-		return fmt.Errorf("failed to copy input directory: %w", err)
+	var pkgRoot string
+	isBinaryMode := config.BinaryFile != ""
+	if isBinaryMode {
+		// Handle binary file mode - stage binary directly without CLI staging area
+		// For relocatable packages, files are staged relative to install location
+		pkgRoot = filepath.Join(tmpDir, "pkgroot")
+		if err := stageBinaryFile(config.BinaryFile, config.BinaryPath, config.InstallLocation, pkgRoot); err != nil {
+			return fmt.Errorf("failed to stage binary file: %w", err)
+		}
+	} else {
+		// Handle directory mode (existing behavior)
+		pkgRoot = filepath.Join(tmpDir, "pkgroot")
+		if err := copyDirectory(config.InputDir, pkgRoot); err != nil {
+			return fmt.Errorf("failed to copy input directory: %w", err)
+		}
 	}
 
 	// Create Payload
@@ -46,9 +66,10 @@ func Build(config BuildConfig) error {
 	}
 
 	// Create PackageInfo
+	// For binary mode, package should be relocatable
 	packageInfoPath := filepath.Join(tmpDir, "PackageInfo")
 	if err := GeneratePackageInfo(packageInfoPath, config.Identifier, config.Version,
-		config.InstallLocation, numFiles, int(sizeKB)); err != nil {
+		config.InstallLocation, numFiles, int(sizeKB), isBinaryMode); err != nil {
 		return fmt.Errorf("failed to create PackageInfo: %w", err)
 	}
 
@@ -57,7 +78,7 @@ func Build(config BuildConfig) error {
 	if err != nil {
 		return fmt.Errorf("failed to get XAR backend: %w", err)
 	}
-	
+
 	fmt.Printf("Using XAR backend: %s\n", backendType)
 	if err := backend.Create(tmpDir, config.OutputPath); err != nil {
 		return fmt.Errorf("failed to create XAR archive: %w", err)
@@ -121,3 +142,37 @@ func copyFile(src, dst string) error {
 	return nil
 }
 
+// stageBinaryFile stages a binary file in the package root
+// For relocatable packages, files are staged relative to the install location
+// If install location is /usr/local/bin, the binary should be at ./crate (not ./usr/local/bin/crate)
+func stageBinaryFile(binaryPath, binaryName, installLocation, pkgRoot string) error {
+	// Determine binary name
+	if binaryName == "" {
+		binaryName = filepath.Base(binaryPath)
+	}
+
+	// For relocatable packages, files should be at the root of pkgRoot (relative to install location)
+	// The install location (/usr/local/bin) will be prepended by the installer
+	// So we just need to place the binary as "crate" in pkgRoot
+	stagingPath := binaryName
+
+	// Create full path in pkg root
+	fullPath := filepath.Join(pkgRoot, stagingPath)
+
+	// Ensure pkgRoot exists
+	if err := os.MkdirAll(pkgRoot, 0755); err != nil {
+		return fmt.Errorf("failed to create pkg root: %w", err)
+	}
+
+	// Copy binary file
+	if err := copyFile(binaryPath, fullPath); err != nil {
+		return fmt.Errorf("failed to copy binary: %w", err)
+	}
+
+	// Make binary executable
+	if err := os.Chmod(fullPath, 0755); err != nil {
+		return fmt.Errorf("failed to set binary permissions: %w", err)
+	}
+
+	return nil
+}

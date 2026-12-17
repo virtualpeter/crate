@@ -1,8 +1,12 @@
 package pkg
 
 import (
+	"bytes"
+	"compress/gzip"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -19,7 +23,7 @@ func TestCreatePayload(t *testing.T) {
 	// Create test files
 	testFiles := map[string]string{
 		"file1.txt":        "Hello, World!",
-		"subdir/file2.txt": "Test content",
+		"subdir/file2.txt": strings.Repeat("a", 4096),
 	}
 
 	for relPath, content := range testFiles {
@@ -39,20 +43,29 @@ func TestCreatePayload(t *testing.T) {
 		t.Fatalf("CreatePayload failed: %v", err)
 	}
 
-	// Verify output file exists
-	if _, err := os.Stat(outputPath); os.IsNotExist(err) {
-		t.Fatal("Payload file was not created")
+	data, err := os.ReadFile(outputPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := gzip.NewReader(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	raw, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.HasPrefix(raw, []byte("070707")) || !bytes.Contains(raw, []byte("TRAILER!!!\x00")) {
+		t.Fatal("expected an odc archive with trailer")
 	}
 
-	// Verify file count
-	expectedFiles := len(testFiles)
+	expectedFiles := len(testFiles) + 2 // "." and "./subdir"
 	if numFiles != expectedFiles {
 		t.Errorf("Expected %d files, got %d", expectedFiles, numFiles)
 	}
 
-	// Verify size is reasonable (should be > 0)
-	if sizeKB < 0 {
-		t.Errorf("Size should be non-negative, got %d", sizeKB)
+	if sizeKB != 4 || sizeKB != int64(len(raw)/1024) {
+		t.Errorf("expected 4 uncompressed KiB, got %d for %d bytes", sizeKB, len(raw))
 	}
 }
-

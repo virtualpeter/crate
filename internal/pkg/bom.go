@@ -1,136 +1,143 @@
 package pkg
 
 import (
-	"bytes"
-	"crypto/md5"
-	"encoding/binary"
 	"fmt"
 	"os"
-	"path/filepath"
-	"time"
+	"os/exec"
+	"runtime"
+	"strings"
+
+	"github.com/virtualpeter/gobom"
 )
 
-// BOM represents a Bill of Materials structure
-type BOM struct {
-	Paths []BOMPath
-	Files []BOMFile
-}
-
-// BOMPath represents a path entry in the BOM
-type BOMPath struct {
-	Path     string
-	FileRefs []uint32
-}
-
-// BOMFile represents a file entry in the BOM
-type BOMFile struct {
-	Path        string
-	Size        int64
-	Permissions os.FileMode
-	MD5         [16]byte
-	UserID      uint32
-	GroupID     uint32
-	ModTime     time.Time
-}
-
-// GenerateBOM creates a BOM file from a directory structure
+// GenerateBOM selects a BOM writer independently of the XAR backend.
 func GenerateBOM(inputDir, outputPath string) error {
-	bom := &BOM{
-		Paths: []BOMPath{},
-		Files: []BOMFile{},
-	}
-
-	err := filepath.Walk(inputDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
-
-		relPath, err := filepath.Rel(inputDir, path)
-		if err != nil {
-			return err
-		}
-
-		if relPath == "." {
-			return nil
-		}
-
-		pkgPath := filepath.ToSlash(relPath)
-
-		if info.IsDir() {
-			bom.Paths = append(bom.Paths, BOMPath{
-				Path:     pkgPath,
-				FileRefs: []uint32{},
-			})
-		} else {
-			var fileMD5 [16]byte
-			if data, err := os.ReadFile(path); err == nil {
-				fileMD5 = md5.Sum(data)
+	backend := os.Getenv("CRATE_BOM_BACKEND")
+	switch backend {
+	case "", "mkbom":
+		if runtime.GOOS == "darwin" {
+			path, err := findMkBOM()
+			if err == nil {
+				return generateWithMkBOM(path, inputDir, outputPath)
 			}
+			if backend == "mkbom" {
+				return err
+			}
+		} else if backend == "mkbom" {
+			return fmt.Errorf("mkbom backend requires macOS")
+		}
+	case "gobom":
+	default:
+		return fmt.Errorf("unknown BOM backend: %s (valid options: mkbom, gobom)", backend)
+	}
+	return gobom.WritePackageBOM(inputDir, outputPath)
+}
 
-			bom.Files = append(bom.Files, BOMFile{
-				Path:        pkgPath,
-				Size:        info.Size(),
-				Permissions: info.Mode().Perm(),
-				MD5:         fileMD5,
-				UserID:      0, // root
-				GroupID:     0, // wheel
-				ModTime:     info.ModTime(),
-			})
+// findMkBOM looks for the mkbom command (macOS only)
+func findMkBOM() (string, error) {
+	// Check common locations for mkbom
+	locations := []string{
+		"/usr/bin/mkbom",
+		"/usr/sbin/mkbom",
+	}
+
+	for _, path := range locations {
+		if _, err := os.Stat(path); err == nil {
+			return path, nil
+		}
+	}
+
+	// Try PATH lookup
+	if path, err := exec.LookPath("mkbom"); err == nil {
+		return path, nil
+	}
+
+	return "", fmt.Errorf("mkbom not found")
+}
+
+// generateWithMkBOM uses the macOS mkbom tool to create a proper BOM file
+// All entries will have UID/GID set to 0/0 (root/wheel) regardless of actual file ownership
+func generateWithMkBOM(mkbomPath, inputDir, outputPath string) error {
+	// First, create a temporary BOM to get the file structure
+	tmpBom := outputPath + ".tmp"
+	cmd := exec.Command(mkbomPath, inputDir, tmpBom)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("mkbom failed: %w\nOutput: %s", err, string(output))
+	}
+	defer os.Remove(tmpBom)
+
+	// Read the BOM using lsbom
+	lsbomCmd := exec.Command("lsbom", tmpBom)
+	lsbomOutput, err := lsbomCmd.Output()
+	if err != nil {
+		return fmt.Errorf("lsbom failed: %w\nOutput: %s", err, string(lsbomOutput))
+	}
+
+	// Parse lsbom output and modify UID/GID to 0/0
+	// Format: path\tmode\tuid/gid\tsize\tchecksum
+	// For directories: path\tmode\tuid/gid
+	lsbomStr := string(lsbomOutput)
+	// Handle both Unix (\n) and Windows (\r\n) line endings
+	lsbomStr = strings.ReplaceAll(lsbomStr, "\r\n", "\n")
+	lines := strings.Split(lsbomStr, "\n")
+	var modifiedLines []string
+	for _, line := range lines {
+		// Don't trim trailing whitespace - might be part of format
+		line = strings.TrimRight(line, "\r")
+		if line == "" {
+			continue
 		}
 
-		return nil
-	})
+		parts := strings.Split(line, "\t")
+		if len(parts) < 3 {
+			// Skip malformed lines
+			continue
+		}
 
+		// Reconstruct line with UID/GID set to 0/0
+		newLine := parts[0] + "\t" + parts[1] + "\t0/0"
+		if len(parts) > 3 {
+			// File entry - include size and checksum
+			newLine += "\t" + strings.Join(parts[3:], "\t")
+		}
+		modifiedLines = append(modifiedLines, newLine)
+	}
+
+	// Ensure we have at least the root directory entry
+	if len(modifiedLines) == 0 {
+		return fmt.Errorf("no entries found in BOM")
+	}
+
+	// Write modified filelist to temp file
+	tmpFilelist, err := os.CreateTemp("", "crate-bom-*.txt")
 	if err != nil {
-		return fmt.Errorf("failed to walk directory for BOM: %w", err)
+		return fmt.Errorf("failed to create temp filelist: %w", err)
+	}
+	defer os.Remove(tmpFilelist.Name())
+	defer tmpFilelist.Close()
+
+	// Join with newlines - ensure trailing newline for mkbom compatibility
+	filelistContent := strings.Join(modifiedLines, "\n")
+	if filelistContent != "" && !strings.HasSuffix(filelistContent, "\n") {
+		filelistContent += "\n"
+	}
+	if _, err := tmpFilelist.WriteString(filelistContent); err != nil {
+		return fmt.Errorf("failed to write filelist: %w", err)
+	}
+	if err := tmpFilelist.Sync(); err != nil {
+		return fmt.Errorf("failed to sync filelist: %w", err)
+	}
+	if err := tmpFilelist.Close(); err != nil {
+		return fmt.Errorf("failed to close filelist: %w", err)
 	}
 
-	return writeBOM(bom, outputPath)
-}
-
-// writeBOM writes a BOM file in the binary format expected by macOS
-// Note: This is a simplified implementation. Full BOM format is complex.
-func writeBOM(bom *BOM, outputPath string) error {
-	file, err := os.Create(outputPath)
+	// Create final BOM using mkbom -i with modified filelist
+	cmd = exec.Command(mkbomPath, "-i", tmpFilelist.Name(), outputPath)
+	output, err = cmd.CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("failed to create BOM file: %w", err)
-	}
-	defer file.Close()
-
-	var buf bytes.Buffer
-
-	// Write BOM header (simplified structure)
-	// Real BOM format includes multiple tables and indices
-	header := []byte("BOMStore")
-	buf.Write(header)
-	buf.Write(make([]byte, 24)) // Reserved space
-
-	// Write file count
-	binary.Write(&buf, binary.BigEndian, uint32(len(bom.Files)))
-
-	// Write path count
-	binary.Write(&buf, binary.BigEndian, uint32(len(bom.Paths)))
-
-	// Write file entries (simplified)
-	for _, bomFile := range bom.Files {
-		pathBytes := []byte(bomFile.Path + "\x00")
-		binary.Write(&buf, binary.BigEndian, uint32(len(pathBytes)))
-		buf.Write(pathBytes)
-		binary.Write(&buf, binary.BigEndian, uint64(bomFile.Size))
-		buf.Write(bomFile.MD5[:])
-		binary.Write(&buf, binary.BigEndian, uint32(bomFile.Permissions))
+		return fmt.Errorf("mkbom -i failed: %w\nOutput: %s", err, string(output))
 	}
 
-	// Write path entries
-	for _, bomPath := range bom.Paths {
-		pathBytes := []byte(bomPath.Path + "\x00")
-		binary.Write(&buf, binary.BigEndian, uint32(len(pathBytes)))
-		buf.Write(pathBytes)
-		binary.Write(&buf, binary.BigEndian, uint32(len(bomPath.FileRefs)))
-	}
-
-	// Write to file
-	_, err = file.Write(buf.Bytes())
-	return err
+	return nil
 }
-

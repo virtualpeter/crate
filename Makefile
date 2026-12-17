@@ -1,23 +1,94 @@
-.PHONY: build clean test install help
+.PHONY: build clean test test-compat test-compat-linux install help deps deps-test deps-build deps-tidy
 
 # Binary name
 BINARY_NAME=crate
 
-# Build the binary
-build:
+# Build the binary (with dependency check)
+build: deps
 	@echo "Building $(BINARY_NAME)..."
 	@go build -o $(BINARY_NAME) .
 	@echo "Build complete: $(BINARY_NAME)"
 
+# Build without dependency check (faster for development)
+build-fast:
+	@echo "Building $(BINARY_NAME) (skipping dependency checks)..."
+	@go build -o $(BINARY_NAME) .
+	@echo "Build complete: $(BINARY_NAME)"
+
+# Dependent modules (using replace directives)
+DEPS := c1p0 gobom xardoz
+
+# Ensure all dependent modules are up to date
+deps-tidy:
+	@echo "Tidying dependencies..."
+	@for dep in $(DEPS); do \
+		if [ -f "$$dep/go.mod" ]; then \
+			echo "Tidying $$dep..."; \
+			(cd $$dep && go mod tidy) || exit 1; \
+		fi; \
+	done
+	@go mod tidy
+	@echo "Dependencies tidied"
+
+# Build dependent modules (if they have build targets)
+deps-build:
+	@echo "Building dependent modules..."
+	@for dep in $(DEPS); do \
+		if [ -f "$$dep/Makefile" ]; then \
+			echo "Building $$dep..."; \
+			$(MAKE) -C $$dep build || exit 1; \
+		else \
+			echo "Verifying $$dep compiles..."; \
+			(cd $$dep && go build ./...) || exit 1; \
+		fi; \
+	done
+	@echo "Dependent modules built"
+
+# Test dependent modules
+deps-test:
+	@echo "Testing dependent modules..."
+	@for dep in $(DEPS); do \
+		echo "Testing $$dep..."; \
+		(cd $$dep && go test ./...) || exit 1; \
+	done
+	@echo "Dependent modules tested"
+
+# Ensure dependencies are in sync and valid
+deps: deps-tidy
+	@echo "Verifying dependencies compile..."
+	@for dep in $(DEPS); do \
+		if [ -d "$$dep" ]; then \
+			echo "Verifying $$dep..."; \
+			(cd $$dep && go build ./...) || exit 1; \
+		else \
+			echo "Warning: $$dep directory not found"; \
+		fi; \
+	done
+	@echo "Dependencies verified"
+
+#
 # Install the binary to GOBIN or ~/go/bin
 install: build
 	@echo "Installing $(BINARY_NAME)..."
 	@go install .
 	@echo "Installation complete"
 
-# Run tests
-test:
-	@echo "Running tests..."
+# Run tests (with dependency tests)
+test: deps-test
+	@echo "Running crate tests..."
+	@go test -v ./...
+
+# Explicitly require a Mac: a skipped suite is not evidence of compatibility.
+test-compat:
+	@test "$$(uname -s)" = Darwin || { echo "test-compat requires macOS"; exit 1; }
+	go test -count=1 -tags=compat -run '^TestPackageCompatibility$$' -v .
+
+test-compat-linux: export CRATE_TEST_LINUX=1
+test-compat-linux: test-compat
+
+# Run tests without dependency tests (faster)
+test-fast:
+	@echo "Running crate tests..."
 	@go test -v ./...
 
 # Run tests with coverage
@@ -42,7 +113,22 @@ clean:
 	@rm -rf test-expanded-*
 	@rm -rf test-pkg/
 	@rm -rf santa-extracted/
+	@echo "Cleaning dependent modules..."
+	@for dep in $(DEPS); do \
+		if [ -f "$$dep/Makefile" ]; then \
+			$(MAKE) -C $$dep clean || true; \
+		fi; \
+	done
 	@echo "Clean complete"
+
+# Clean everything including dependencies
+clean-deps: clean
+	@echo "Cleaning dependent modules..."
+	@for dep in $(DEPS); do \
+		if [ -f "$$dep/Makefile" ]; then \
+			$(MAKE) -C $$dep clean || true; \
+		fi; \
+	done
 
 # Clean everything including reference packages
 clean-all: clean
@@ -53,8 +139,14 @@ clean-all: clean
 	@rm -f santa.pkg
 	@echo "Deep clean complete"
 
-# Format code
+# Format code (including dependencies)
 fmt:
+	@echo "Formatting code in dependent modules..."
+	@for dep in $(DEPS); do \
+		if [ -d "$$dep" ]; then \
+			(cd $$dep && go fmt ./...) || true; \
+		fi; \
+	done
 	@echo "Formatting code..."
 	@go fmt ./...
 	@echo "Formatting complete"
@@ -87,13 +179,22 @@ build-all: build-linux build-darwin build-windows
 # Help target
 help:
 	@echo "Available targets:"
-	@echo "  build          - Build the binary"
+	@echo "  build          - Build the binary (with dependency checks)"
+	@echo "  build-fast     - Build the binary (skip dependency checks)"
 	@echo "  install        - Build and install the binary"
-	@echo "  test           - Run tests"
+	@echo "  test           - Run tests (including dependency tests)"
+	@echo "  test-compat    - Compare Apple and Crate packages on macOS"
+	@echo "  test-compat-linux - Also build packages in Podman and verify them on macOS"
+	@echo "  test-fast      - Run tests (skip dependency tests)"
 	@echo "  test-coverage  - Run tests with coverage report"
+	@echo "  deps           - Verify dependencies are up to date and compile"
+	@echo "  deps-build     - Build all dependent modules"
+	@echo "  deps-test      - Test all dependent modules"
+	@echo "  deps-tidy      - Run 'go mod tidy' on all dependencies"
 	@echo "  clean          - Remove build artifacts and test files"
+	@echo "  clean-deps     - Clean including dependent modules"
 	@echo "  clean-all      - Remove everything including reference packages"
-	@echo "  fmt            - Format code"
+	@echo "  fmt            - Format code (including dependencies)"
 	@echo "  lint           - Run linter (requires golangci-lint)"
 	@echo "  build-linux    - Build for Linux"
 	@echo "  build-darwin   - Build for macOS"

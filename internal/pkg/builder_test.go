@@ -1,12 +1,20 @@
 package pkg
 
 import (
+	"bytes"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
 	"testing"
 )
 
 func TestBuild(t *testing.T) {
+	// Exercise the Linux writers in the ordinary Mac test run too.
+	t.Setenv("CRATE_XAR_BACKEND", "xardoz")
+	t.Setenv("CRATE_BOM_BACKEND", "gobom")
 	tmpDir := t.TempDir()
 	inputDir := filepath.Join(tmpDir, "input")
 	outputPath := filepath.Join(tmpDir, "test.pkg")
@@ -18,9 +26,9 @@ func TestBuild(t *testing.T) {
 
 	// Create test files
 	testFiles := map[string]string{
-		"bin/myapp":        "#!/bin/bash\necho 'Hello'",
-		"share/data.txt":   "Some data",
-		"etc/config.conf":  "key=value",
+		"bin/myapp":       "#!/bin/bash\necho 'Hello'",
+		"share/data.txt":  "Some data",
+		"etc/config.conf": "key=value",
 	}
 
 	for relPath, content := range testFiles {
@@ -52,23 +60,36 @@ func TestBuild(t *testing.T) {
 		t.Fatalf("Build failed: %v", err)
 	}
 
-	// Verify output file exists
-	if _, err := os.Stat(outputPath); os.IsNotExist(err) {
-		t.Fatal("Package file was not created")
-	}
-
-	// Verify file has content
-	info, err := os.Stat(outputPath)
+	data, err := os.ReadFile(outputPath)
 	if err != nil {
-		t.Fatalf("Failed to stat package file: %v", err)
+		t.Fatal(err)
 	}
-	if info.Size() == 0 {
-		t.Fatal("Package file is empty")
+	if !bytes.HasPrefix(data, []byte("xar!")) || !bytes.Contains(data, []byte("BOMStore")) || !bytes.Contains(data, []byte(`identifier="com.example.test"`)) {
+		t.Fatal("expected a stored XAR with a BOM and the requested package identifier")
 	}
+	if runtime.GOOS == "darwin" {
+		out, err := exec.Command("/usr/sbin/pkgutil", "--payload-files", outputPath).CombinedOutput()
+		got := strings.Split(strings.TrimSpace(string(out)), "\n")
+		slices.Sort(got)
+		want := []string{".", "./bin", "./bin/myapp", "./etc", "./etc/config.conf", "./share", "./share/data.txt"}
+		if err != nil || !slices.Equal(got, want) {
+			t.Fatalf("pkgutil --payload-files: %v, got %q, want %q", err, got, want)
+		}
+	}
+}
 
-	// Verify it's a reasonable size (should be > 1KB for our test files)
-	if info.Size() < 1024 {
-		t.Errorf("Package file seems too small: %d bytes", info.Size())
+func TestForcedBOMBackend(t *testing.T) {
+	root := t.TempDir()
+	dest := filepath.Join(t.TempDir(), "Bom")
+	t.Setenv("CRATE_BOM_BACKEND", "unknown")
+	if err := GenerateBOM(root, dest); err == nil {
+		t.Fatal("unknown BOM backend silently accepted")
+	}
+	if runtime.GOOS != "darwin" {
+		t.Setenv("CRATE_BOM_BACKEND", "mkbom")
+		if err := GenerateBOM(root, dest); err == nil {
+			t.Fatal("forced macOS backend silently fell back to Go")
+		}
 	}
 }
 
@@ -107,4 +128,3 @@ func TestCopyDirectory(t *testing.T) {
 		t.Errorf("Content mismatch: expected 'test content', got '%s'", string(content))
 	}
 }
-

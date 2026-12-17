@@ -1,13 +1,8 @@
 # crate
 
-A cross-platform Go CLI tool for building macOS `.pkg` installer files without requiring macOS or macOS-specific tools. Built entirely in pure Go, crate can run on Linux, macOS, and other platforms.
-
-## Features
-
-- ✅ **Cross-platform**: Builds macOS `.pkg` files on Linux, macOS, or any Go-supported platform
-- ✅ **Pure Go**: No external dependencies on macOS tools like `pkgbuild` or `productbuild`
-- ✅ **No macOS required**: Create `.pkg` files without needing access to a Mac
-- ✅ **Standard format**: Generates standard macOS installer packages compatible with macOS Installer
+Crate builds unsigned macOS component packages (`.pkg`) on Linux and macOS.
+The Linux path is pure Go. On macOS, Crate can also use the system `xar` and
+`mkbom` commands. Apple's `pkgbuild` is only used as a reference in tests.
 
 ## Installation
 
@@ -19,10 +14,10 @@ cd crate
 go build -o crate
 ```
 
-### Using Go Install
+### Using Go Install from the checkout
 
 ```bash
-go install github.com/yourusername/crate@latest
+go install .
 ```
 
 ### Build for Different Platforms
@@ -33,9 +28,6 @@ GOOS=linux GOARCH=amd64 go build -o crate-linux-amd64
 
 # Build for macOS (on any platform)
 GOOS=darwin GOARCH=amd64 go build -o crate-darwin-amd64
-
-# Build for Windows
-GOOS=windows GOARCH=amd64 go build -o crate-windows-amd64.exe
 ```
 
 ## Usage
@@ -146,34 +138,26 @@ crate build --help
 
 crate builds macOS `.pkg` files by creating the standard package structure:
 
-1. **Payload**: Creates a gzip-compressed CPIO archive containing all files
-2. **BOM (Bill of Materials)**: Generates binary metadata with file paths, permissions, and checksums
-3. **PackageInfo**: Creates XML metadata describing the package (identifier, version, install location)
-4. **XAR Archive**: Packages everything into a XAR archive (the `.pkg` format)
+1. **Payload**: gzip-compressed portable ASCII (`odc`) CPIO with root:wheel ownership.
+2. **Bom**: file paths, modes, ownership, sizes and POSIX `cksum` checksums.
+3. **PackageInfo**: package identity, install location, entry count (including directories and `.`) and uncompressed archive size in whole KiB.
+4. **XAR**: packages these members without compressing `Payload` a second time.
 
-All components are implemented in pure Go, making it fully cross-platform.
+See the [macOS package format reference](reference/PKG_FORMAT.md) for the
+byte layouts, a worked example and how to diagnose Installer read errors.
 
 ## Dependencies
 
-crate uses either the [xardoz](https://github.com/virtualpeter/xardoz) module (pure Go) or macOS libxar (system library) for XAR archive creation. The backend is automatically selected, but can be explicitly chosen via the `CRATE_XAR_BACKEND` environment variable.
-
-### XAR Backend Selection
-
-By default, crate automatically selects the best available backend:
-- **On macOS**: Uses `libxar` (system library) if available, falls back to `xardoz` otherwise
-- **On other platforms**: Uses `xardoz` (pure Go)
-
-You can explicitly choose a backend:
+The three Go dependencies are local modules (`c1p0`, `gobom`, `xardoz`).
+Keep all three directories beside the root `go.mod`. On macOS, set **both**
+selectors to exercise the Linux code path:
 
 ```bash
-# Use xardoz (pure Go, works on all platforms)
-CRATE_XAR_BACKEND=xardoz crate build --input ./app --output app.pkg --id com.example.app
-
-# Use libxar (macOS only, more reliable)
-CRATE_XAR_BACKEND=libxar crate build --input ./app --output app.pkg --id com.example.app
+CRATE_XAR_BACKEND=xardoz CRATE_BOM_BACKEND=gobom \
+  ./crate build --inputdir ./app --output app.pkg --id com.example.app
 ```
 
-See `internal/pkg/BACKENDS.md` for detailed documentation on backend selection.
+See [backend selection](internal/pkg/BACKENDS.md).
 
 ## Project Structure
 
@@ -188,11 +172,13 @@ crate/
 │   │   ├── libxar_backend.go # libxar backend (macOS)
 │   │   ├── bom.go            # BOM file generation
 │   │   ├── payload.go        # Payload (cpio+gzip) creation
-│   │   ├── cpio.go           # CPIO archive writer
 │   │   ├── packageinfo.go    # PackageInfo XML generation
 │   │   └── BACKENDS.md       # Backend selection documentation
 │   └── cmd/
 │       └── build.go          # Build command handler
+├── c1p0/                      # CPIO writers (odc for packages, newc standalone)
+├── gobom/                     # Go BOM reader and writer
+├── compat_darwin_test.go      # Apple vs Crate integration tests
 ├── xardoz/                    # XAR library module (separate module)
 │   ├── xar.go                # XAR archive creation
 │   ├── cmd/
@@ -207,7 +193,7 @@ crate/
 
 ### Prerequisites
 
-- Go 1.25.4 or later
+- Go 1.27.0 or later
 
 ### Build
 
@@ -218,38 +204,44 @@ go build -o crate
 ### Run Tests
 
 ```bash
-# Run all tests
-go test ./...
-
-# Run tests with verbose output
-go test -v ./...
-
-# Run tests with coverage
-go test -cover ./...
+make test               # all four modules; go test ./... alone skips nested modules
+make test-compat        # on macOS: Apple reference + four backend combinations
+make test-compat-linux  # also generate packages in an offline Linux container
 ```
+
+The Linux comparison requires a running Podman machine with the checkout
+shared. Cache the image first with `podman pull docker.io/library/golang:1.27`.
+The target builds with `CGO_ENABLED=0` and
+runs the Linux binary inside Podman. The host checks the resulting packages
+directly, without repacking them.
 
 ### Run Locally
 
 ```bash
-go run main.go build --input ./testdata --output test.pkg --id com.example.test
+go run . build --inputdir ./testdata --output test.pkg --id com.example.test
 ```
 
 ## Limitations
 
-- **Code Signing**: The generated packages are not code-signed. For distribution, you may need to sign them separately using `codesign` and `notarize` tools (requires macOS and Apple Developer account).
+- **Signing**: Packages are unsigned. Distribution signing (`productsign`) and notarization are separate steps.
 - **Install Scripts**: Pre-install and post-install scripts are not currently supported (can be added in future versions).
 - **Distribution Packages**: Currently creates component packages. Distribution packages (`.pkg` with multiple components) are not supported yet.
 
 ## Testing Generated Packages
 
-To test a generated `.pkg` file on macOS:
+To check a package on macOS without installing it:
 
-1. Transfer the `.pkg` file to a macOS system
-2. Double-click to open with Installer, or run:
-   ```bash
-   sudo installer -pkg yourpackage.pkg -target /
-   ```
-3. Verify files are installed to the specified location
+```bash
+xar -tf yourpackage.pkg
+pkgutil --payload-files yourpackage.pkg
+installer -pkginfo -pkg yourpackage.pkg
+installer -showChoicesXML -pkg yourpackage.pkg
+```
+
+Check the actual path list: `pkgutil` can print a CPIO error and exit zero.
+The automated tests also extract and compare files, BOM entries and metadata
+for a single executable and a nested directory. These checks verify parsing
+and extraction, not installation, Gatekeeper approval or signing.
 
 ## License
 

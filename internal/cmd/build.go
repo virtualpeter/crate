@@ -125,72 +125,9 @@ func BuildCommand(args []string) error {
 			return fmt.Errorf("--binary must be a file, not a directory (use --inputdir for directories)")
 		}
 
-		// Create temporary staging directory
-		tmpStaging, err := os.MkdirTemp("", "crate-binary-*")
-		if err != nil {
-			return fmt.Errorf("failed to create staging directory: %w", err)
-		}
-		defer os.RemoveAll(tmpStaging)
-
-		// Determine binary name
-		binaryName := filepath.Base(binaryAbs)
-		if *binaryPath != "" {
-			binaryName = *binaryPath
-		}
-
-		// Parse install location to get directory structure
-		// If install location is /usr/local/bin, we need bin/crate in staging
-		// Build function will prepend /usr/local to everything in staging
-		installDir := *installLocation
-		
-		// Extract the relative path from install location
-		// /usr/local/bin -> bin
-		// /usr/local -> (empty/root)
-		// /tmp -> tmp
-		var stagingPath string
-		if installDir == "/" {
-			stagingPath = binaryName
-		} else {
-			// Remove leading / and create relative path
-			relPath := strings.TrimPrefix(installDir, "/")
-			if relPath == "" {
-				stagingPath = binaryName
-			} else {
-				stagingPath = filepath.Join(relPath, binaryName)
-			}
-			
-			// Adjust install location to be the root parent
-			// /usr/local/bin -> /usr/local
-			// /usr/local -> /
-			if installDir != "/" {
-				parent := filepath.Dir(installDir)
-				if parent == "/" {
-					*installLocation = "/"
-				} else {
-					*installLocation = parent
-				}
-			}
-		}
-
-		// Create directory structure in staging area
-		stagingBinary := filepath.Join(tmpStaging, stagingPath)
-		stagingDir := filepath.Dir(stagingBinary)
-		if err := os.MkdirAll(stagingDir, 0755); err != nil {
-			return fmt.Errorf("failed to create staging directory: %w", err)
-		}
-
-		// Copy binary to staging area
-		if err := copyFile(binaryAbs, stagingBinary); err != nil {
-			return fmt.Errorf("failed to copy binary to staging: %w", err)
-		}
-
-		// Make binary executable
-		if err := os.Chmod(stagingBinary, 0755); err != nil {
-			return fmt.Errorf("failed to set binary permissions: %w", err)
-		}
-
-		// Use staging directory as input
-		inputAbs = tmpStaging
+		// Pass binary directly to builder - no staging area needed in CLI
+		// Builder will handle creating the correct directory structure
+		inputAbs = binaryAbs
 	} else if *inputDir != "" {
 		// Handle directory input
 		// Default location to /usr/local for directories
@@ -227,12 +164,31 @@ func BuildCommand(args []string) error {
 		outputAbs += ".pkg"
 	}
 
-	config := pkg.BuildConfig{
-		InputDir:        inputAbs,
-		OutputPath:      outputAbs,
-		Identifier:      *identifier,
-		Version:         *version,
-		InstallLocation: *installLocation,
+	// Build configuration
+	var config pkg.BuildConfig
+	if *binary != "" {
+		// Binary mode - pass binary directly
+		binaryName := filepath.Base(inputAbs)
+		if *binaryPath != "" {
+			binaryName = *binaryPath
+		}
+		config = pkg.BuildConfig{
+			BinaryFile:      inputAbs,
+			BinaryPath:      binaryName,
+			OutputPath:      outputAbs,
+			Identifier:      *identifier,
+			Version:         *version,
+			InstallLocation: *installLocation,
+		}
+	} else {
+		// Directory mode (existing behavior)
+		config = pkg.BuildConfig{
+			InputDir:        inputAbs,
+			OutputPath:      outputAbs,
+			Identifier:      *identifier,
+			Version:         *version,
+			InstallLocation: *installLocation,
+		}
 	}
 
 	fmt.Printf("Building package %s version %s...\n", *identifier, *version)

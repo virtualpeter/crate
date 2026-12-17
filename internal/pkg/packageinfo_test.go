@@ -11,7 +11,7 @@ func TestGeneratePackageInfo(t *testing.T) {
 	tmpDir := t.TempDir()
 	outputPath := filepath.Join(tmpDir, "PackageInfo")
 
-	err := GeneratePackageInfo(outputPath, "com.example.test", "1.0.0", "/usr/local", 10, 1024)
+	err := GeneratePackageInfo(outputPath, "com.example.test", "1.0.0", "/usr/local", 10, 1024, false)
 	if err != nil {
 		t.Fatalf("GeneratePackageInfo failed: %v", err)
 	}
