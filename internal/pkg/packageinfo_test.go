@@ -1,52 +1,50 @@
 package pkg
 
 import (
+	"encoding/xml"
 	"os"
 	"path/filepath"
-	"strings"
+	"reflect"
 	"testing"
 )
 
-func TestGeneratePackageInfo(t *testing.T) {
-	tmpDir := t.TempDir()
-	outputPath := filepath.Join(tmpDir, "PackageInfo")
-
-	err := GeneratePackageInfo(outputPath, "com.example.test", "1.0.0", "/usr/local", 10, 1024, false)
+func TestWritePackageInfo(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "PackageInfo")
+	bundles := []Bundle{
+		{Path: "./R&D.app", BundleInfo: BundleInfo{"org.example.a<b>", "1.0", "7"}},
+		{Path: "./R&D.app/Contents/PlugIns/P.bundle", BundleInfo: BundleInfo{Identifier: "org.example.p"}, Nested: true},
+		{Path: "./Tools.framework", BundleInfo: BundleInfo{Identifier: "org.example.f"}},
+	}
+	want := NewPackageInfo(`com.example."quoted"&'more'`, "1.0<beta>", "/Library/Acme & Tools",
+		PayloadInfo{NumberOfFiles: 10, InstallKBytes: 1024}, bundles)
+	if err := WritePackageInfo(path, want); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
 	if err != nil {
-		t.Fatalf("GeneratePackageInfo failed: %v", err)
+		t.Fatal(err)
 	}
-
-	// Verify file was created
-	if _, err := os.Stat(outputPath); os.IsNotExist(err) {
-		t.Fatal("PackageInfo file was not created")
+	var got PackageInfo
+	if err := xml.Unmarshal(data, &got); err != nil {
+		t.Fatalf("PackageInfo is not well-formed: %v\n%s", err, data)
 	}
-
-	// Read and verify content
-	content, err := os.ReadFile(outputPath)
-	if err != nil {
-		t.Fatalf("Failed to read PackageInfo file: %v", err)
+	got.XMLName = want.XMLName
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("round trip:\ngot  %+v\nwant %+v", got, want)
 	}
-
-	contentStr := string(content)
-	if len(contentStr) == 0 {
-		t.Fatal("PackageInfo file is empty")
-	}
-
-	// Check for expected XML elements
-	expectedElements := []string{
-		"com.example.test",
-		"1.0.0",
-		"/usr/local",
-		"10",
-		"1024",
-		"pkg-info",
-		"payload",
-	}
-
-	for _, elem := range expectedElements {
-		if !strings.Contains(contentStr, elem) {
-			t.Errorf("PackageInfo should contain '%s'", elem)
+	ids := func(l BundleList) (s []string) {
+		for _, b := range l.Bundles {
+			s = append(s, b.ID)
 		}
+		return s
+	}
+	if got := ids(got.UpgradeBundle); !reflect.DeepEqual(got, []string{"org.example.a<b>", "org.example.f"}) {
+		t.Errorf("upgrade-bundle %q: nested bundles must be excluded", got)
+	}
+	if got := ids(got.StrictIdentifier); !reflect.DeepEqual(got, []string{"org.example.a<b>"}) {
+		t.Errorf("strict-identifier %q: only .app bundles qualify", got)
+	}
+	if got.Overwrite != "true" || got.Relocatable != "false" || got.PostInstallAction != "none" {
+		t.Errorf("unexpected defaults: %+v", got)
 	}
 }
-

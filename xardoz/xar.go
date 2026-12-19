@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+
+// Package xardoz writes unsigned, flat XAR containers for macOS Installer.
 package xardoz
 
 import (
@@ -5,16 +8,35 @@ import (
 	"compress/zlib"
 	"crypto/sha1"
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"hash"
+	"hash/adler32"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 )
 
-// Header represents the XAR file header
-type Header struct {
+// XAR's "application/x-gzip" member encoding is a zlib (RFC 1950) stream.
+const (
+	encodingGzip  = "application/x-gzip"
+	encodingOctet = "application/octet-stream"
+)
+
+// The TOC is reserved before Payload is streamed, so its size must be fixed:
+// the XML is padded to tocXMLSize and stored in one uncompressed zlib block.
+const (
+	headerSize = 28
+	tocXMLSize = 4096
+	tocSize    = 2 + 5 + tocXMLSize + 4 // zlib header, stored block header, data, Adler-32
+	heapStart  = headerSize + tocSize
+	payloadOff = sha1.Size // heap offset of Payload, after the TOC digest
+)
+
+// The 28-byte XAR v1 header is serialized in network byte order.
+type header struct {
 	Magic              [4]byte
 	Size               uint16
 	Version            uint16
@@ -23,159 +45,332 @@ type Header struct {
 	ChecksumAlgorithm  uint32
 }
 
-// File represents a file entry in the XAR TOC
-type File struct {
-	Name  string
-	Type  string
-	Mode  string
-	User  string
-	Group string
-	Data  FileData
+type member struct {
+	name      string
+	size      int64 // decoded bytes
+	length    int64 // stored bytes in the heap
+	encoding  string
+	archived  string
+	extracted string
 }
 
-// FileData represents file data information
-type FileData struct {
-	Length            uint64
-	Offset            uint64
-	Size              uint64
-	Encoding          string
-	ArchivedChecksum  string // SHA1 of compressed data
-	ExtractedChecksum string // SHA1 of uncompressed data
+// Writer streams a package to a private temporary file beside the output.
+// Write supplies Payload, which must already be gzip-compressed; Finish
+// then appends Bom and PackageInfo, which may depend on the payload pass,
+// and atomically replaces the output. Payload is written once, directly into
+// the package, so it is never staged or copied.
+type Writer struct {
+	path    string
+	dir     string
+	f       *os.File
+	payload hash.Hash
+	n       int64
+	err     error
 }
 
-// Create writes the three staged package members verbatim. Payload already
-// contains a gzip stream; Installer must not need to undo XAR compression.
-func Create(inputDir, outputPath string) error {
-	// All offsets are relative to the heap following the compressed TOC.
-	// Its first entry is the digest of that TOC, not part of the header.
-	offset := uint64(sha1.Size)
-	var files []File
-	var inputs []*io.SectionReader
-	for _, name := range []string{"Bom", "PackageInfo", "Payload"} {
-		f, err := os.Open(filepath.Join(inputDir, name))
-		if err != nil {
-			return err
-		}
-		defer f.Close()
-		info, err := f.Stat()
-		if err != nil {
-			return err
-		}
-		h := sha1.New()
-		n, err := io.Copy(h, f)
-		if err != nil {
-			return err
-		}
-		hash := fmt.Sprintf("%x", h.Sum(nil))
-		files = append(files, File{
-			Name: name, Type: "file", Mode: fmt.Sprintf("%04o", info.Mode().Perm()),
-			User: "root", Group: "wheel",
-			Data: FileData{
-				Offset: offset, Length: uint64(n), Size: uint64(n),
-				Encoding: "application/octet-stream", ArchivedChecksum: hash, ExtractedChecksum: hash,
-			},
-		})
-		inputs = append(inputs, io.NewSectionReader(f, 0, n))
-		offset += uint64(n)
+// NewWriter starts a package at outputPath. The output directory must exist;
+// the output must be absent or a regular file. Call Finish or Abort.
+func NewWriter(outputPath string) (*Writer, error) {
+	if outputPath == "" {
+		return nil, errors.New("xardoz: output path is required")
 	}
+	mode := os.FileMode(0666)
+	if existing, err := os.Lstat(outputPath); err == nil {
+		if !existing.Mode().IsRegular() {
+			return nil, fmt.Errorf("%s: expected a regular output file", outputPath)
+		}
+		mode &= existing.Mode().Perm()
+	} else if !os.IsNotExist(err) {
+		return nil, err
+	}
+	// A private directory keeps the unfinished file private while allowing
+	// the normal creation umask, and puts it on the output's file system.
+	dir, err := os.MkdirTemp(filepath.Dir(outputPath), ".xardoz-")
+	if err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(filepath.Join(dir, "package"), os.O_RDWR|os.O_CREATE|os.O_EXCL, mode)
+	if err == nil {
+		_, err = f.Seek(heapStart+payloadOff, io.SeekStart)
+		if err != nil {
+			f.Close()
+		}
+	}
+	if err != nil {
+		os.RemoveAll(dir)
+		return nil, err
+	}
+	return &Writer{path: outputPath, dir: dir, f: f, payload: sha1.New()}, nil
+}
 
-	tocXML := buildTOCXML(files)
-	var tocBuf bytes.Buffer
-	zlibWriter := zlib.NewWriter(&tocBuf)
-	if _, err := zlibWriter.Write([]byte(tocXML)); err != nil {
-		return fmt.Errorf("failed to compress TOC: %w", err)
+// Write appends Payload bytes.
+func (w *Writer) Write(p []byte) (int, error) {
+	if w.err != nil {
+		return 0, w.err
 	}
-	if err := zlibWriter.Close(); err != nil {
-		return fmt.Errorf("failed to close zlib writer: %w", err)
+	if w.f == nil {
+		return 0, errors.New("xardoz: write after Finish or Abort")
 	}
-	compressedTOC := tocBuf.Bytes()
-	digest := sha1.Sum(compressedTOC)
-	header := Header{
-		Magic: [4]byte{'x', 'a', 'r', '!'}, Size: 28, Version: 1,
-		TOCLen: uint64(len(compressedTOC)), UncompressedTOCLen: uint64(len(tocXML)),
-		ChecksumAlgorithm: 1, // XAR_CKSUM_SHA1
+	n, err := w.f.Write(p)
+	w.payload.Write(p[:n])
+	w.n += int64(n)
+	if err == nil && n != len(p) {
+		err = io.ErrShortWrite
 	}
+	w.err = err
+	return n, err
+}
 
-	out, err := os.Create(outputPath)
+// Abort discards the unfinished package, leaving any existing output intact.
+func (w *Writer) Abort() error {
+	if w.f == nil {
+		return nil
+	}
+	err := w.f.Close()
+	w.f = nil
+	return errors.Join(err, os.RemoveAll(w.dir))
+}
+
+// Finish compresses bom and packageInfo into the heap, writes the header and
+// table of contents, syncs, and renames the package over the output. On
+// failure the output is left intact. An optional scripts reader is stored
+// uncompressed, like Payload, because Scripts is already a gzip stream.
+func (w *Writer) Finish(bom, packageInfo io.Reader, scripts ...io.Reader) error {
+	if w.f == nil {
+		return errors.New("xardoz: Finish after Finish or Abort")
+	}
+	var script io.Reader
+	if len(scripts) > 0 {
+		script = scripts[0]
+	}
+	err := w.finish(bom, packageInfo, script)
+	if err == nil {
+		err = w.f.Sync()
+	}
+	closeErr := w.f.Close()
+	w.f = nil
+	if err = errors.Join(err, closeErr); err == nil {
+		err = os.Rename(filepath.Join(w.dir, "package"), w.path)
+	}
+	return errors.Join(err, os.RemoveAll(w.dir))
+}
+
+func (w *Writer) finish(bom, packageInfo, scripts io.Reader) error {
+	if w.err != nil {
+		return w.err
+	}
+	if w.n == 0 {
+		return errors.New("xardoz: Payload is empty")
+	}
+	digest := fmt.Sprintf("%x", w.payload.Sum(nil))
+	files := []member{{name: "Payload", size: w.n, length: w.n, encoding: encodingOctet, archived: digest, extracted: digest}}
+	if scripts != nil {
+		stored, err := w.store("Scripts", scripts)
+		if err != nil {
+			return err
+		}
+		files = append(files, stored)
+	}
+	for _, m := range []struct {
+		name string
+		r    io.Reader
+	}{{"Bom", bom}, {"PackageInfo", packageInfo}} {
+		compressed, err := w.compress(m.name, m.r)
+		if err != nil {
+			return err
+		}
+		files = append(files, compressed)
+	}
+	var prefix bytes.Buffer
+	if err := writeTOC(&prefix, files); err != nil {
+		return err
+	}
+	_, err := w.f.WriteAt(prefix.Bytes(), 0)
+	return err
+}
+
+type countWriter int64
+
+func (c *countWriter) Write(p []byte) (int, error) {
+	*c += countWriter(len(p))
+	return len(p), nil
+}
+
+func (w *Writer) compress(name string, r io.Reader) (member, error) {
+	archived, extracted := sha1.New(), sha1.New()
+	var length, size countWriter
+	z, err := zlib.NewWriterLevel(io.MultiWriter(w.f, archived, &length), zlib.BestCompression)
+	if err != nil {
+		return member{}, err
+	}
+	if _, err := io.Copy(io.MultiWriter(z, extracted, &size), r); err != nil {
+		return member{}, fmt.Errorf("%s: %w", name, err)
+	}
+	if err := z.Close(); err != nil {
+		return member{}, fmt.Errorf("%s: %w", name, err)
+	}
+	if size == 0 {
+		return member{}, fmt.Errorf("xardoz: %s is empty", name)
+	}
+	return member{
+		name: name, size: int64(size), length: int64(length), encoding: encodingGzip,
+		archived: fmt.Sprintf("%x", archived.Sum(nil)), extracted: fmt.Sprintf("%x", extracted.Sum(nil)),
+	}, nil
+}
+
+func (w *Writer) store(name string, r io.Reader) (member, error) {
+	h := sha1.New()
+	var n countWriter
+	if _, err := io.Copy(io.MultiWriter(w.f, h, &n), r); err != nil {
+		return member{}, fmt.Errorf("%s: %w", name, err)
+	}
+	if n == 0 {
+		return member{}, fmt.Errorf("xardoz: %s is empty", name)
+	}
+	digest := fmt.Sprintf("%x", h.Sum(nil))
+	return member{
+		name: name, size: int64(n), length: int64(n), encoding: encodingOctet,
+		archived: digest, extracted: digest,
+	}, nil
+}
+
+// Create packages the nonempty regular files Bom, PackageInfo and Payload
+// from inputDir, ignoring unrelated entries. Bom and PackageInfo are
+// compressed in the XAR heap; Payload must already be a gzip stream and is
+// stored without a second compression layer. On macOS and Linux the
+// destination is replaced atomically after a successful write.
+func Create(inputDir, outputPath string) (result error) {
+	if inputDir == "" || outputPath == "" {
+		return errors.New("xardoz: input directory and output path are required")
+	}
+	existing, err := os.Lstat(outputPath)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	readers := make(map[string]io.Reader)
+	names := []string{"Bom", "PackageInfo", "Payload"}
+	if _, err := os.Lstat(filepath.Join(inputDir, "Scripts")); err == nil {
+		names = append(names, "Scripts")
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	for _, name := range names {
+		path := filepath.Join(inputDir, name)
+		info, err := os.Lstat(path)
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() || info.Size() <= 0 {
+			return fmt.Errorf("%s: expected a nonempty regular file", path)
+		}
+		if existing != nil && os.SameFile(existing, info) {
+			return fmt.Errorf("%s: output aliases an input member", path)
+		}
+		f, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if err := f.Close(); err != nil {
+				result = errors.Join(result, err)
+			}
+		}()
+		opened, err := f.Stat()
+		if err != nil {
+			return err
+		}
+		if !os.SameFile(info, opened) {
+			return fmt.Errorf("%s: file changed while opening", path)
+		}
+		readers[name] = &exactReader{r: f, left: info.Size(), name: name}
+	}
+	w, err := NewWriter(outputPath)
 	if err != nil {
 		return err
 	}
-	defer out.Close()
-	if err := binary.Write(out, binary.BigEndian, header); err != nil {
-		return err
+	if _, err := io.Copy(w, readers["Payload"]); err != nil {
+		return errors.Join(err, w.Abort())
 	}
-	if _, err := out.Write(compressedTOC); err != nil {
-		return err
+	if scripts, ok := readers["Scripts"]; ok {
+		return w.Finish(readers["Bom"], readers["PackageInfo"], scripts)
 	}
-	if _, err := out.Write(digest[:]); err != nil {
-		return err
-	}
-	for i, input := range inputs {
-		if _, err := io.CopyN(out, input, input.Size()); err != nil {
-			return fmt.Errorf("write %s: %w", files[i].Name, err)
-		}
-	}
-	return out.Close()
+	return w.Finish(readers["Bom"], readers["PackageInfo"])
 }
 
-func buildTOCXML(files []File) string {
-	var builder strings.Builder
-	builder.WriteString(`<?xml version="1.0" encoding="UTF-8"?>`)
-	builder.WriteString(`<xar>`)
-	builder.WriteString(`<toc>`)
-	builder.WriteString(fmt.Sprintf(`<creation-time>%s</creation-time>`, time.Now().UTC().Format("2006-01-02T15:04:05")))
-	// The checksum starts at heap offset zero.
-	builder.WriteString(`<checksum style="sha1"><offset>0</offset><size>20</size></checksum>`)
-
-	// Files are listed in reverse order (highest id first)
-	// Add id attributes starting from len(files) down to 1
-	fileID := len(files)
-	for _, file := range files {
-		builder.WriteString(fmt.Sprintf(`<file id="%d">`, fileID))
-		fileID--
-		builder.WriteString(fmt.Sprintf(`<name>%s</name>`, escapeXML(file.Name)))
-		if file.Type != "" {
-			builder.WriteString(fmt.Sprintf(`<type>%s</type>`, escapeXML(file.Type)))
-		}
-		if file.Mode != "" {
-			builder.WriteString(fmt.Sprintf(`<mode>%s</mode>`, escapeXML(file.Mode)))
-		}
-		if file.User != "" {
-			builder.WriteString(fmt.Sprintf(`<user>%s</user>`, escapeXML(file.User)))
-		}
-		if file.Group != "" {
-			builder.WriteString(fmt.Sprintf(`<group>%s</group>`, escapeXML(file.Group)))
-		}
-		if file.Data.Size > 0 {
-			builder.WriteString(`<data>`)
-			builder.WriteString(fmt.Sprintf(`<length>%d</length>`, file.Data.Length))
-			builder.WriteString(fmt.Sprintf(`<offset>%d</offset>`, file.Data.Offset))
-			builder.WriteString(fmt.Sprintf(`<size>%d</size>`, file.Data.Size))
-			if file.Data.Encoding != "" {
-				builder.WriteString(fmt.Sprintf(`<encoding style="%s"/>`, file.Data.Encoding))
-			}
-			// Add checksum elements (required by macOS tools)
-			if file.Data.ArchivedChecksum != "" {
-				builder.WriteString(fmt.Sprintf(`<archived-checksum style="sha1">%s</archived-checksum>`, file.Data.ArchivedChecksum))
-			}
-			if file.Data.ExtractedChecksum != "" {
-				builder.WriteString(fmt.Sprintf(`<extracted-checksum style="sha1">%s</extracted-checksum>`, file.Data.ExtractedChecksum))
-			}
-			builder.WriteString(`</data>`)
-		}
-		builder.WriteString(`</file>`)
-	}
-
-	builder.WriteString(`</toc>`)
-	builder.WriteString(`</xar>`)
-	return builder.String()
+// exactReader fails unless r yields exactly left bytes, so a member that
+// grows or shrinks while archiving is rejected.
+type exactReader struct {
+	r    io.Reader
+	left int64
+	name string
 }
 
-func escapeXML(s string) string {
-	s = strings.ReplaceAll(s, "&", "&amp;")
-	s = strings.ReplaceAll(s, "<", "&lt;")
-	s = strings.ReplaceAll(s, ">", "&gt;")
-	s = strings.ReplaceAll(s, "\"", "&quot;")
-	s = strings.ReplaceAll(s, "'", "&apos;")
-	return s
+func (e *exactReader) Read(p []byte) (int, error) {
+	if int64(len(p)) > e.left+1 {
+		p = p[:e.left+1]
+	}
+	n, err := e.r.Read(p)
+	e.left -= int64(n)
+	switch {
+	case e.left < 0:
+		return n, fmt.Errorf("%s: size changed while archiving", e.name)
+	case err == io.EOF && e.left > 0:
+		return n, fmt.Errorf("%s: size changed while archiving", e.name)
+	}
+	return n, err
+}
+
+// writeTOC writes the header, the stored table of contents and its digest,
+// laying out the heap in the order of files after the digest.
+func writeTOC(out io.Writer, files []member) error {
+	var raw bytes.Buffer
+	raw.WriteString(`<?xml version="1.0" encoding="UTF-8"?><xar><toc>`)
+	fmt.Fprintf(&raw, `<creation-time>%s</creation-time>`, time.Now().UTC().Format("2006-01-02T15:04:05"))
+	raw.WriteString(`<checksum style="sha1"><offset>0</offset><size>20</size></checksum>`)
+	// Only fixed member names, MIME constants, numeric fields and hex digests
+	// enter the XML. Offsets are relative to the heap, starting after the TOC digest.
+	offset := int64(sha1.Size)
+	for i, m := range files {
+		if m.length > math.MaxInt64-offset {
+			return fmt.Errorf("%s: XAR heap too large", m.name)
+		}
+		fmt.Fprintf(&raw, `<file id="%d"><name>%s</name><type>file</type><mode>0644</mode>`, i+1, m.name)
+		raw.WriteString(`<user>root</user><group>wheel</group><data>`)
+		fmt.Fprintf(&raw, `<length>%d</length><offset>%d</offset><size>%d</size>`, m.length, offset, m.size)
+		fmt.Fprintf(&raw, `<encoding style="%s"/>`, m.encoding)
+		fmt.Fprintf(&raw, `<archived-checksum style="sha1">%s</archived-checksum>`, m.archived)
+		fmt.Fprintf(&raw, `<extracted-checksum style="sha1">%s</extracted-checksum>`, m.extracted)
+		raw.WriteString(`</data></file>`)
+		offset += m.length
+	}
+	raw.WriteString(`</toc>`)
+	const end = `</xar>`
+	if raw.Len()+len(end) > tocXMLSize {
+		return errors.New("xardoz: table of contents too large")
+	}
+	raw.Write(bytes.Repeat([]byte(" "), tocXMLSize-raw.Len()-len(end)))
+	raw.WriteString(end)
+
+	// One final stored deflate block: BFINAL=1, BTYPE=00, LEN and ~LEN.
+	stored := make([]byte, 0, tocSize)
+	stored = append(stored, 0x78, 0x01, 0x01)
+	stored = binary.LittleEndian.AppendUint16(stored, tocXMLSize)
+	stored = binary.LittleEndian.AppendUint16(stored, ^uint16(tocXMLSize))
+	stored = append(stored, raw.Bytes()...)
+	stored = binary.BigEndian.AppendUint32(stored, adler32.Checksum(raw.Bytes()))
+
+	h := header{
+		Magic: [4]byte{'x', 'a', 'r', '!'}, Size: headerSize, Version: 1,
+		TOCLen: tocSize, UncompressedTOCLen: tocXMLSize,
+		ChecksumAlgorithm: 1, // XAR_CKSUM_SHA1
+	}
+	var prefix bytes.Buffer
+	if err := binary.Write(&prefix, binary.BigEndian, h); err != nil {
+		return err
+	}
+	digest := sha1.Sum(stored)
+	prefix.Write(stored)
+	prefix.Write(digest[:])
+	_, err := prefix.WriteTo(out)
+	return err
 }

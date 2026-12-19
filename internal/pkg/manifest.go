@@ -1,0 +1,489 @@
+package pkg
+
+import (
+	"bytes"
+	"compress/gzip"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/virtualpeter/c1p0"
+	"github.com/virtualpeter/gobom"
+)
+
+// node is one payload entry. Only metadata is held in memory; file contents
+// are streamed from source when the payload is written.
+type node struct {
+	name     string      // "." or "./a/b"
+	source   string      // host path; empty for a synthetic directory
+	mode     os.FileMode // Go mode, for materialising the tree
+	unix     uint32      // st_mode including the file type bits
+	mtime    time.Time
+	size     int64 // lstat size
+	target   string
+	dev, ino uint64
+	nlink    uint32
+	group    int // 1-based hard-link group of a regular file, or 0
+	children int
+	sidecar  bool
+	data     []byte // AppleDouble bytes for a sidecar
+	owner    uint32 // owner's unix mode, for the BOM sidecar record
+}
+
+// manifest describes the payload tree in archive order: a directory
+// precedes its contents and siblings are sorted by name.
+type manifest struct {
+	nodes     []node
+	component bool           // the root is synthetic and excluded from the counters
+	dirs      map[string]int // directory name to node index
+	firsts    map[int]int    // hard-link group to the index of its first name
+	sums      []uint32       // POSIX cksum of each regular file's first name
+	summed    []bool
+}
+
+type inode struct{ dev, ino uint64 }
+
+func (m *manifest) add(n node) {
+	if m.dirs == nil {
+		m.dirs, m.firsts = make(map[string]int), make(map[int]int)
+	}
+	if len(m.nodes) > 0 {
+		m.nodes[m.dirs[n.name[:strings.LastIndexByte(n.name, '/')]]].children++
+	}
+	if n.mode.IsDir() {
+		m.dirs[n.name] = len(m.nodes)
+	}
+	if _, ok := m.firsts[n.group]; !ok && n.group != 0 {
+		m.firsts[n.group] = len(m.nodes)
+	}
+	m.nodes = append(m.nodes, n)
+}
+
+func statNode(name, source string, info os.FileInfo) (node, error) {
+	stat := info.Sys().(*syscall.Stat_t)
+	n := node{
+		name: name, source: source, mode: info.Mode(), unix: uint32(stat.Mode), mtime: info.ModTime(),
+		size: info.Size(), dev: uint64(stat.Dev), ino: uint64(stat.Ino), nlink: uint32(stat.Nlink),
+	}
+	switch {
+	case info.IsDir(), info.Mode().IsRegular():
+	case info.Mode()&os.ModeSymlink != 0:
+		target, err := os.Readlink(source)
+		if err != nil {
+			return n, err
+		}
+		n.target = target
+	default:
+		return n, fmt.Errorf("%s: unsupported file type %s", source, info.Mode().Type())
+	}
+	return n, nil
+}
+
+// walk adds src and everything below it as prefix. WalkDir visits names in
+// lexical order and reports each entry's lstat information once.
+func (m *manifest) walk(src, prefix string, filter bool) error {
+	groups := make(map[inode]int)
+	for _, n := range m.nodes {
+		if n.group != 0 {
+			groups[inode{n.dev, n.ino}] = n.group
+		}
+	}
+	return filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if filter && path != src && excluded(d) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if path == src && !info.IsDir() {
+			return fmt.Errorf("%s: expected a directory", src)
+		}
+		name := prefix
+		if path != src {
+			rel, err := filepath.Rel(src, path)
+			if err != nil {
+				return err
+			}
+			name += "/" + filepath.ToSlash(rel)
+		}
+		n, err := statNode(name, path, info)
+		if err != nil {
+			return err
+		}
+		if info.Mode().IsRegular() && info.Sys().(*syscall.Stat_t).Nlink > 1 {
+			key := inode{n.dev, n.ino}
+			if groups[key] == 0 {
+				groups[key] = len(groups) + 1
+			}
+			n.group = groups[key]
+		}
+		m.add(n)
+		return nil
+	})
+}
+
+// scanDirectory describes a directory installed in place, like pkgbuild
+// --root. With filter, pkgbuild's default exclusions are skipped.
+func scanDirectory(src string, filter bool) (*manifest, error) {
+	m := &manifest{}
+	if err := m.walk(filepath.Clean(src), ".", filter); err != nil {
+		return nil, err
+	}
+	return m.finish(), nil
+}
+
+// scanBundle describes a bundle installed by name, like pkgbuild
+// --component. The synthetic root takes the parent directory's mode and
+// time. Bundles are not filtered.
+func scanBundle(bundle string) (*manifest, error) {
+	bundle = filepath.Clean(bundle)
+	parent, err := os.Stat(filepath.Dir(bundle))
+	if err != nil {
+		return nil, err
+	}
+	m := &manifest{component: true}
+	m.add(syntheticDir(".", parent.Mode(), uint32(parent.Sys().(*syscall.Stat_t).Mode), parent.ModTime()))
+	if err := m.walk(bundle, "./"+filepath.Base(bundle), false); err != nil {
+		return nil, err
+	}
+	return m.finish(), nil
+}
+
+// scanBinary describes one regular file at a relative path, below
+// synthetic 0755 directories.
+func scanBinary(binary, rel string) (*manifest, error) {
+	if rel == "" {
+		rel = filepath.Base(binary)
+	}
+	if !filepath.IsLocal(rel) {
+		return nil, fmt.Errorf("invalid relative binary path %q", rel)
+	}
+	info, err := os.Lstat(binary)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s: expected a regular file", binary)
+	}
+	m := &manifest{}
+	now := time.Now()
+	m.add(syntheticDir(".", os.ModeDir|0755, syscall.S_IFDIR|0755, now))
+	parts := strings.Split(filepath.ToSlash(filepath.Clean(rel)), "/")
+	name := "."
+	for _, dir := range parts[:len(parts)-1] {
+		name += "/" + dir
+		m.add(syntheticDir(name, os.ModeDir|0755, syscall.S_IFDIR|0755, now))
+	}
+	n, err := statNode(name+"/"+parts[len(parts)-1], binary, info)
+	if err != nil {
+		return nil, err
+	}
+	m.add(n)
+	return m.finish(), nil
+}
+
+func syntheticDir(name string, mode os.FileMode, unix uint32, mtime time.Time) node {
+	return node{name: name, mode: mode, unix: unix, mtime: mtime}
+}
+
+func (m *manifest) finish() *manifest {
+	for i := range m.nodes {
+		if n := &m.nodes[i]; n.source == "" {
+			// APFS reports 32 bytes per entry, including "." and "..".
+			n.size = 32 * int64(n.children+2)
+		}
+	}
+	m.sums = make([]uint32, len(m.nodes))
+	m.summed = make([]bool, len(m.nodes))
+	return m
+}
+
+// numberOfFiles counts payload entries as pkgbuild does: every entry, except
+// the synthetic root of a component.
+func (m *manifest) numberOfFiles() int {
+	n := len(m.nodes)
+	if m.component {
+		n--
+		// pkgbuild --component omits AppleDouble entries from numberOfFiles.
+		for _, node := range m.nodes {
+			if node.sidecar {
+				n--
+			}
+		}
+	}
+	return n
+}
+
+// installKBytes estimates the installed size as pkgbuild does, counting each
+// inode once by its lstat size. For --root, every object including the root
+// is rounded up to 512-byte blocks and the block total halved. For
+// --component, the root is synthetic and the exact byte total is divided by
+// 1024. Directory sizes depend on the file system, so the estimate can vary
+// between hosts.
+func (m *manifest) installKBytes() int64 {
+	seen := make(map[inode]bool)
+	var bytes, blocks int64
+	for i, n := range m.nodes {
+		if m.component && i == 0 {
+			continue
+		}
+		if n.sidecar {
+			continue
+		}
+		if n.source != "" {
+			key := inode{n.dev, n.ino}
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+		}
+		bytes += n.size
+		blocks += (n.size + 511) / 512
+	}
+	if m.component {
+		return bytes / 1024
+	}
+	return blocks / 2
+}
+
+// first returns the node holding a regular file's checksum: the first name
+// of its hard-link group, or the node itself.
+func (m *manifest) first(i int) int {
+	if g := m.nodes[i].group; g != 0 {
+		return m.firsts[g]
+	}
+	return i
+}
+
+// writePayload streams a gzip-compressed odc CPIO archive of the tree. With
+// checksums, it also records each regular file's POSIX cksum for the BOM
+// from the same read.
+func (m *manifest) writePayload(out io.Writer, checksums bool) error {
+	entries := make([]c1p0.Entry, len(m.nodes))
+	for i, n := range m.nodes {
+		entries[i] = c1p0.Entry{Name: n.name, Mode: n.unix, MTime: n.mtime.Unix(), Target: n.target}
+		if n.sidecar {
+			entries[i].Size, entries[i].NLink, entries[i].Sidecar = n.size, n.nlink, true
+			if n.group != 0 {
+				entries[i].Inode = uint64(n.group)
+			}
+			continue
+		}
+		if n.mode.IsRegular() {
+			entries[i].Size, entries[i].Inode = n.size, uint64(n.group)
+		}
+	}
+	gz, err := newParallelGzip(out, gzip.DefaultCompression)
+	if err != nil {
+		return err
+	}
+	_, err = c1p0.WritePackageArchive(gz, entries, func(i int) (io.ReadCloser, error) {
+		owner := m.first(i)
+		return m.open(i, owner, checksums && !m.summed[owner])
+	})
+	return errors.Join(err, gz.Close())
+}
+
+type sourceFile struct {
+	*os.File
+	m     *manifest
+	n     *node
+	owner int
+	sum   *gobom.Cksum
+}
+
+func (m *manifest) open(i, owner int, sum bool) (io.ReadCloser, error) {
+	n := &m.nodes[i]
+	if n.sidecar {
+		return io.NopCloser(bytes.NewReader(n.data)), nil
+	}
+	f, err := os.OpenFile(n.source, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+	s := &sourceFile{File: f, m: m, n: n, owner: owner}
+	if err := s.check(true); err != nil {
+		f.Close()
+		return nil, err
+	}
+	if sum {
+		s.sum = new(gobom.Cksum)
+	}
+	return s, nil
+}
+
+// check rejects a file replaced or modified since the tree was scanned.
+func (s *sourceFile) check(identity bool) error {
+	info, err := s.Stat()
+	if err != nil {
+		return err
+	}
+	stat := info.Sys().(*syscall.Stat_t)
+	if identity && (uint64(stat.Dev) != s.n.dev || uint64(stat.Ino) != s.n.ino) ||
+		!info.Mode().IsRegular() || info.Size() != s.n.size || !info.ModTime().Equal(s.n.mtime) {
+		return fmt.Errorf("%s: changed while packaging", s.n.source)
+	}
+	return nil
+}
+
+func (s *sourceFile) Read(p []byte) (int, error) {
+	n, err := s.File.Read(p)
+	if s.sum != nil {
+		s.sum.Write(p[:n])
+	}
+	return n, err
+}
+
+func (s *sourceFile) Close() error {
+	err := s.check(false)
+	if err == nil && s.sum != nil {
+		s.m.sums[s.owner], s.m.summed[s.owner] = s.sum.Sum32(), true
+	}
+	return errors.Join(err, s.File.Close())
+}
+
+// bomEntries describes the tree for gobom after writePayload has recorded
+// the checksums. Owners are root:wheel. A component's root has mode 0, so
+// Installer leaves the install location's permissions alone.
+func (m *manifest) bomEntries() ([]gobom.Entry, error) {
+	entries := make([]gobom.Entry, len(m.nodes))
+	for i, n := range m.nodes {
+		e := gobom.Entry{BOMEntry: gobom.BOMEntry{
+			Path: n.name, Mode: uint16(n.unix), ModTime: uint32(n.mtime.Unix()), LinkName: n.target,
+		}}
+		switch {
+		case n.sidecar:
+			e.Type, e.Mode, e.Sidecar = gobom.TypeFile, uint16(n.owner), true
+			e.UID, e.GID, e.ModTime, e.Size, e.Checksum = 0, 0, 0, 0, 0
+		case n.mode.IsDir():
+			e.Type = gobom.TypeDir
+		case n.mode.IsRegular():
+			owner := m.first(i)
+			if !m.summed[owner] {
+				return nil, fmt.Errorf("%s: no checksum recorded", n.name)
+			}
+			e.Type, e.Size, e.Checksum, e.Inode = gobom.TypeFile, uint64(n.size), m.sums[owner], uint64(n.group)
+		default:
+			e.Type = gobom.TypeLink
+		}
+		entries[i] = e
+	}
+	if m.component {
+		entries[0].Mode = 0
+	}
+	return entries, nil
+}
+
+// stage materialises the tree at dst for tools that need a real directory,
+// such as mkbom. Modes, times, symlinks and hard links are preserved.
+func (m *manifest) stage(dst string) error {
+	type directory struct {
+		path  string
+		mode  os.FileMode
+		mtime time.Time
+	}
+	var dirs []directory
+	for i, n := range m.nodes {
+		dest := filepath.Join(dst, filepath.FromSlash(n.name))
+		switch {
+		case n.sidecar:
+			if err := os.WriteFile(dest, n.data, 0644); err != nil {
+				return err
+			}
+		case n.mode.IsDir():
+			dirs = append(dirs, directory{dest, n.mode, n.mtime})
+			if err := os.Mkdir(dest, 0700); err != nil {
+				return err
+			}
+		case n.mode&os.ModeSymlink != 0:
+			if err := os.Symlink(n.target, dest); err != nil {
+				return err
+			}
+			if err := setSymlinkMode(dest, n.mode); err != nil {
+				return err
+			}
+			if err := setSymlinkTime(dest, n.mtime); err != nil {
+				return err
+			}
+		case m.first(i) != i:
+			first := filepath.Join(dst, filepath.FromSlash(m.nodes[m.first(i)].name))
+			if err := os.Link(first, dest); err != nil {
+				return err
+			}
+		default:
+			if err := copyFile(n.source, dest, n.mode, n.mtime); err != nil {
+				return err
+			}
+		}
+	}
+	// Keep every parent writable until all files and hard links are in place,
+	// and set directory times after their contents stop changing.
+	for _, dir := range slices.Backward(dirs) {
+		if err := setMode(dir.path, dir.mode); err != nil {
+			return err
+		}
+		if err := os.Chtimes(dir.path, dir.mtime, dir.mtime); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// bundles infers bundle components the way pkgbuild does. A directory below
+// the root is a bundle if Contents/Info.plist, Resources/Info.plist or
+// Info.plist holds a CFBundleIdentifier. A plist reached through a symlink
+// is attributed to the first directory that finds it, so a framework is
+// recorded once. Nested bundles are recorded but receive no upgrade rules.
+func (m *manifest) bundles() ([]Bundle, error) {
+	var bundles []Bundle
+	seen := make(map[string]bool)
+	skip := make(map[string]bool) // support directories of found bundles
+	var parents []string
+	for _, n := range m.nodes[1:] {
+		if !n.mode.IsDir() || n.source == "" {
+			continue
+		}
+		for len(parents) > 0 && !strings.HasPrefix(n.name, parents[len(parents)-1]+"/") {
+			parents = parents[:len(parents)-1]
+		}
+		if skip[n.name] {
+			continue
+		}
+		for _, sub := range []string{"Contents", "Resources", ""} {
+			plist := filepath.Join(n.source, sub, "Info.plist")
+			if info, err := os.Stat(plist); err != nil || !info.Mode().IsRegular() {
+				continue
+			}
+			real, err := filepath.EvalSymlinks(plist)
+			if err != nil || seen[real] {
+				continue
+			}
+			info, err := readInfoPlist(plist)
+			if err != nil || info.Identifier == "" {
+				continue
+			}
+			seen[real] = true
+			if sub != "" {
+				skip[n.name+"/"+sub] = true
+			}
+			bundles = append(bundles, Bundle{Path: n.name, BundleInfo: info, Nested: len(parents) > 0})
+			parents = append(parents, n.name)
+			break
+		}
+	}
+	return bundles, nil
+}

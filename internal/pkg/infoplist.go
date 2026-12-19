@@ -1,84 +1,213 @@
 package pkg
 
 import (
+	"bytes"
+	"encoding/binary"
 	"encoding/xml"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
+	"unicode/utf16"
 )
 
-// Plist represents a macOS property list (plist) structure
-type Plist struct {
-	XMLName xml.Name `xml:"plist"`
-	Dict    Dict     `xml:"dict"`
+// BundleInfo holds the Info.plist values that pkgbuild records for a bundle.
+type BundleInfo struct {
+	Identifier   string // CFBundleIdentifier
+	ShortVersion string // CFBundleShortVersionString
+	Version      string // CFBundleVersion
 }
 
-// Dict represents a dictionary in a plist
-type Dict struct {
-	Key    []string `xml:"key"`
-	String []string `xml:"string"`
-}
-
-// ParseInfoPlist parses a macOS Info.plist file and extracts version and identifier
-// Supports XML format plist files (binary plists are not supported)
-func ParseInfoPlist(appPath string) (version, identifier string, err error) {
-	// Construct path to Info.plist in app bundle
-	infoPlistPath := filepath.Join(appPath, "Contents", "Info.plist")
-	
-	// Check if path exists
-	if _, err := os.Stat(infoPlistPath); os.IsNotExist(err) {
-		return "", "", fmt.Errorf("Info.plist not found at %s (is this a valid .app bundle?)", infoPlistPath)
+// ParseInfoPlist reads Contents/Info.plist from an app bundle.
+func ParseInfoPlist(appPath string) (BundleInfo, error) {
+	info, err := readInfoPlist(filepath.Join(appPath, "Contents", "Info.plist"))
+	if errors.Is(err, os.ErrNotExist) {
+		return info, fmt.Errorf("Info.plist not found in %s (is this a valid .app bundle?)", appPath)
 	}
-	
-	// Read Info.plist file
-	data, err := os.ReadFile(infoPlistPath)
+	if err == nil && info.Identifier == "" {
+		err = errors.New("CFBundleIdentifier not found in Info.plist")
+	}
+	return info, err
+}
+
+// PackageVersion derives a package version from CFBundleShortVersionString
+// the way pkgbuild --component does: the leading digits and dots, as three
+// numeric components. A missing value gives "0".
+func PackageVersion(shortVersion string) string {
+	if shortVersion == "" {
+		return "0"
+	}
+	if end := strings.IndexFunc(shortVersion, func(r rune) bool {
+		return r != '.' && (r < '0' || r > '9')
+	}); end >= 0 {
+		shortVersion = shortVersion[:end]
+	}
+	var n [3]uint64
+	for i, part := range strings.SplitN(shortVersion, ".", 4) {
+		if i < len(n) {
+			n[i], _ = strconv.ParseUint(part, 10, 64)
+		}
+	}
+	return fmt.Sprintf("%d.%d.%d", n[0], n[1], n[2])
+}
+
+func readInfoPlist(path string) (BundleInfo, error) {
+	data, err := os.ReadFile(path)
 	if err != nil {
-		return "", "", fmt.Errorf("failed to read Info.plist: %w", err)
+		return BundleInfo{}, err
 	}
-	
-	// Check if it's a binary plist (starts with "bplist")
-	if len(data) >= 6 && string(data[0:6]) == "bplist" {
-		return "", "", fmt.Errorf("binary plist format is not supported (Info.plist must be in XML format)")
+	var values map[string]string
+	if bytes.HasPrefix(data, []byte("bplist")) {
+		values, err = binaryPlistStrings(data)
+	} else {
+		values, err = xmlPlistStrings(data)
 	}
-	
-	// Parse XML plist
-	var plist Plist
-	if err := xml.Unmarshal(data, &plist); err != nil {
-		return "", "", fmt.Errorf("failed to parse Info.plist XML: %w", err)
+	if err != nil {
+		return BundleInfo{}, fmt.Errorf("%s: %w", path, err)
 	}
-	
-	// Extract version and identifier from key-value pairs
-	// Info.plist uses alternating key-value pairs in a dict
-	// Keys and strings are in separate arrays that alternate
-	
-	identifier = ""
-	version = ""
-	
-	// Iterate through keys and find corresponding string values
-	for i, key := range plist.Dict.Key {
-		// The string at index i corresponds to the key at index i
-		if i < len(plist.Dict.String) {
-			switch key {
-			case "CFBundleIdentifier":
-				identifier = plist.Dict.String[i]
-			case "CFBundleShortVersionString":
-				version = plist.Dict.String[i]
-			case "CFBundleVersion":
-				// Only use CFBundleVersion if CFBundleShortVersionString wasn't found
-				if version == "" {
-					version = plist.Dict.String[i]
-				}
+	return BundleInfo{
+		Identifier:   values["CFBundleIdentifier"],
+		ShortVersion: values["CFBundleShortVersionString"],
+		Version:      values["CFBundleVersion"],
+	}, nil
+}
+
+// xmlPlistStrings returns the string values of the top-level dictionary.
+func xmlPlistStrings(data []byte) (map[string]string, error) {
+	d := xml.NewDecoder(bytes.NewReader(data))
+	next := func() (xml.StartElement, error) {
+		for {
+			tok, err := d.Token()
+			if err != nil {
+				return xml.StartElement{}, err
+			}
+			switch t := tok.(type) {
+			case xml.StartElement:
+				return t, nil
+			case xml.EndElement:
+				return xml.StartElement{}, io.EOF
 			}
 		}
 	}
-	
-	if identifier == "" {
-		return "", "", fmt.Errorf("CFBundleIdentifier not found in Info.plist")
+	for _, want := range []string{"plist", "dict"} {
+		start, err := next()
+		if err != nil || start.Name.Local != want {
+			return nil, fmt.Errorf("invalid XML property list: expected <%s>", want)
+		}
 	}
-	if version == "" {
-		version = "1.0.0" // Default version if not found
+	values := make(map[string]string)
+	for {
+		start, err := next()
+		if err == io.EOF {
+			return values, nil
+		}
+		if err != nil {
+			return nil, fmt.Errorf("invalid XML property list: %w", err)
+		}
+		var key string
+		if start.Name.Local != "key" || d.DecodeElement(&key, &start) != nil {
+			return nil, errors.New("invalid XML property list: expected <key>")
+		}
+		value, err := next()
+		if err != nil {
+			return nil, fmt.Errorf("invalid XML property list: no value for %q", key)
+		}
+		if value.Name.Local == "string" {
+			var s string
+			if err := d.DecodeElement(&s, &value); err != nil {
+				return nil, err
+			}
+			values[key] = s
+		} else if err := d.Skip(); err != nil {
+			return nil, err
+		}
 	}
-	
-	return version, identifier, nil
 }
 
+// binaryPlistStrings returns the string values of a bplist00 top-level
+// dictionary. Other value types are ignored.
+func binaryPlistStrings(data []byte) (map[string]string, error) {
+	invalid := errors.New("invalid binary property list")
+	if len(data) < 40 || string(data[:8]) != "bplist00" {
+		return nil, invalid
+	}
+	trailer := data[len(data)-32:]
+	offsetSize, refSize := int(trailer[6]), int(trailer[7])
+	count := binary.BigEndian.Uint64(trailer[8:])
+	top := binary.BigEndian.Uint64(trailer[16:])
+	table := binary.BigEndian.Uint64(trailer[24:])
+	if offsetSize < 1 || offsetSize > 8 || refSize < 1 || refSize > 8 || top >= count ||
+		table > uint64(len(data)) || count > (uint64(len(data))-table)/uint64(offsetSize) {
+		return nil, invalid
+	}
+	readUint := func(b []byte) uint64 {
+		var n uint64
+		for _, c := range b {
+			n = n<<8 | uint64(c)
+		}
+		return n
+	}
+	offset := func(ref uint64) (int, bool) {
+		if ref >= count {
+			return 0, false
+		}
+		at := table + ref*uint64(offsetSize)
+		off := readUint(data[at : at+uint64(offsetSize)])
+		return int(off), off < table
+	}
+	// header returns the object type, element count and start of its content.
+	header := func(ref uint64) (byte, int, int, bool) {
+		off, ok := offset(ref)
+		if !ok {
+			return 0, 0, 0, false
+		}
+		marker := data[off]
+		kind, n, pos := marker>>4, int(marker&0xF), off+1
+		if n == 0xF {
+			if pos >= len(data) || data[pos]>>4 != 1 {
+				return 0, 0, 0, false
+			}
+			size := 1 << (data[pos] & 0xF)
+			if size > 8 || pos+1+size > len(data) {
+				return 0, 0, 0, false
+			}
+			n, pos = int(readUint(data[pos+1:pos+1+size])), pos+1+size
+		}
+		return kind, n, pos, n >= 0 && n <= len(data)
+	}
+	str := func(ref uint64) (string, bool) {
+		kind, n, pos, ok := header(ref)
+		switch {
+		case !ok:
+		case kind == 0x5 && pos+n <= len(data):
+			return string(data[pos : pos+n]), true
+		case kind == 0x6 && pos+2*n <= len(data):
+			units := make([]uint16, n)
+			for i := range units {
+				units[i] = binary.BigEndian.Uint16(data[pos+2*i:])
+			}
+			return string(utf16.Decode(units)), true
+		}
+		return "", false
+	}
+	kind, n, pos, ok := header(top)
+	if !ok || kind != 0xD || pos+2*n*refSize > len(data) {
+		return nil, invalid
+	}
+	values := make(map[string]string)
+	for i := range n {
+		k := readUint(data[pos+i*refSize : pos+(i+1)*refSize])
+		v := readUint(data[pos+(n+i)*refSize : pos+(n+i+1)*refSize])
+		key, ok := str(k)
+		if !ok {
+			return nil, invalid
+		}
+		if value, ok := str(v); ok {
+			values[key] = value
+		}
+	}
+	return values, nil
+}

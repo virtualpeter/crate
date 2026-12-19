@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 )
 
 // libxarBackend implements XARBackend using macOS xar command-line tool
@@ -28,7 +29,11 @@ func NewLibxarBackend() (XARBackend, error) {
 func (b *libxarBackend) Create(inputDir, outputPath string) error {
 	// Installer reads the gzip stream directly at Payload's XAR heap offset.
 	// A second layer of compression works in xar but breaks pkgutil.
-	cmd := exec.Command("xar", "-c", "-f", outputPath, "--no-compress=^Payload$", "Bom", "PackageInfo", "Payload")
+	args := []string{"-c", "-f", outputPath, "--no-compress=^Payload$", "--no-compress=^Scripts$", "Bom", "PackageInfo", "Payload"}
+	if _, err := os.Stat(filepath.Join(inputDir, "Scripts")); err == nil {
+		args = append(args, "Scripts")
+	}
+	cmd := exec.Command("xar", args...)
 	cmd.Dir = inputDir
 
 	// Capture output for debugging

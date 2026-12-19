@@ -38,6 +38,23 @@ func TestPackageBOM(t *testing.T) {
 	if len(want) != 0 {
 		t.Errorf("missing entries: %v", want)
 	}
+
+	if err := ClearRootMode(path); err != nil {
+		t.Fatal(err)
+	}
+	cleared, err := ReadBOM(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, e := range cleared {
+		if e.Path == "." {
+			if e.Mode != 0 || e.Type != TypeDir {
+				t.Errorf("root after ClearRootMode: %+v", e)
+			}
+		} else if e != entries[i] {
+			t.Errorf("ClearRootMode changed %+v to %+v", entries[i], e)
+		}
+	}
 }
 
 func TestReadBOM(t *testing.T) {

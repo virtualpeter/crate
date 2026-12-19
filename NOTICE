@@ -1,0 +1,19 @@
+Crate
+Copyright (c) 2025-2026 Peter Viertel
+Licensed under the MIT License; see LICENSE.
+
+The c1p0, gobom and xardoz modules are also MIT-licensed; see the LICENSE
+file in each directory.
+
+Binary distributions
+
+Crate binaries are statically linked with the Go standard library and
+runtime, Copyright 2009 The Go Authors, distributed under the BSD 3-Clause
+License. Include the Go LICENSE file (https://go.dev/LICENSE) with any
+binary release.
+
+Some target-specific Go runtime files carry additional permissive notices.
+For example, runtime/memmove_amd64.s is derived from Inferno and is
+Copyright 1994-1999 Lucent Technologies Inc., with revisions Copyright
+2000-2007 Vita Nuova Holdings Limited, under an MIT-style licence. Check the
+notices for the Go version and target you release, and include each one.

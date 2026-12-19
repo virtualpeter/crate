@@ -1,126 +1,101 @@
 package pkg
 
 import (
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"testing"
 )
 
-func TestParseInfoPlist(t *testing.T) {
-	// Create a temporary directory with a mock Info.plist
-	tmpDir := t.TempDir()
-	appPath := filepath.Join(tmpDir, "TestApp.app")
-	contentsPath := filepath.Join(appPath, "Contents")
-	infoPlistPath := filepath.Join(contentsPath, "Info.plist")
-	
-	// Create directory structure
-	if err := os.MkdirAll(contentsPath, 0755); err != nil {
-		t.Fatalf("Failed to create app bundle structure: %v", err)
+func writeApp(t *testing.T, plist []byte) string {
+	t.Helper()
+	app := filepath.Join(t.TempDir(), "TestApp.app")
+	if err := os.MkdirAll(filepath.Join(app, "Contents"), 0755); err != nil {
+		t.Fatal(err)
 	}
-	
-	// Create a simple XML plist
-	plistXML := `<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-	<key>CFBundleIdentifier</key>
-	<string>com.example.testapp</string>
-	<key>CFBundleShortVersionString</key>
-	<string>2.5.0</string>
-	<key>CFBundleVersion</key>
-	<string>42</string>
-</dict>
-</plist>`
-	
-	if err := os.WriteFile(infoPlistPath, []byte(plistXML), 0644); err != nil {
-		t.Fatalf("Failed to write Info.plist: %v", err)
+	if err := os.WriteFile(filepath.Join(app, "Contents", "Info.plist"), plist, 0644); err != nil {
+		t.Fatal(err)
 	}
-	
-	// Test parsing
-	version, identifier, err := ParseInfoPlist(appPath)
-	if err != nil {
-		t.Fatalf("ParseInfoPlist failed: %v", err)
-	}
-	
-	if identifier != "com.example.testapp" {
-		t.Errorf("Expected identifier 'com.example.testapp', got '%s'", identifier)
-	}
-	
-	if version != "2.5.0" {
-		t.Errorf("Expected version '2.5.0', got '%s'", version)
-	}
+	return app
 }
 
-func TestParseInfoPlistWithCFBundleVersion(t *testing.T) {
-	// Test when only CFBundleVersion is present (no CFBundleShortVersionString)
-	tmpDir := t.TempDir()
-	appPath := filepath.Join(tmpDir, "TestApp.app")
-	contentsPath := filepath.Join(appPath, "Contents")
-	infoPlistPath := filepath.Join(contentsPath, "Info.plist")
-	
-	if err := os.MkdirAll(contentsPath, 0755); err != nil {
-		t.Fatalf("Failed to create app bundle structure: %v", err)
-	}
-	
-	plistXML := `<?xml version="1.0" encoding="UTF-8"?>
+// Arrays, nested dictionaries and booleans precede the wanted keys.
+const mixedXML = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Text</string>
+			<key>LSItemContentTypes</key>
+			<array><string>public.plain-text</string></array>
+		</dict>
+	</array>
+	<key>LSUIElement</key>
+	<true/>
+	<key>LSMinimumSystemVersion</key>
+	<integer>12</integer>
 	<key>CFBundleIdentifier</key>
-	<string>com.example.testapp</string>
+	<string>org.example.Sample</string>
+	<key>CFBundleShortVersionString</key>
+	<string>2.3.4</string>
 	<key>CFBundleVersion</key>
-	<string>1.2.3</string>
+	<string>502</string>
 </dict>
 </plist>`
-	
-	if err := os.WriteFile(infoPlistPath, []byte(plistXML), 0644); err != nil {
-		t.Fatalf("Failed to write Info.plist: %v", err)
-	}
-	
-	version, identifier, err := ParseInfoPlist(appPath)
+
+// The same values in bplist00 form, with a non-ASCII CFBundleName.
+const mixedBinary = "62706c6973743030d6010203040506070e0f1011125f1015434642756e646c65446f63756d656e7454797065735b4c535549456c656d656e745f1012434642756e646c654964656e7469666965725f101a434642756e646c6553686f727456657273696f6e537472696e675f100f434642756e646c6556657273696f6e5c434642756e646c654e616d65a108d2090a0b0c5f1010434642756e646c65547970654e616d655f10124c534974656d436f6e74656e7454797065735454657874a10d5f10117075626c69632e706c61696e2d74657874095f10126f72672e6578616d706c652e53616d706c6555322e332e345335303266005300e4006d0070006c006500080015002d0039004e006b007d008a008c009100a400b900be00c000d400d500ea00f000f40000000000000201000000000000001300000000000000000000000000000101"
+
+func TestParseInfoPlist(t *testing.T) {
+	binary, err := hex.DecodeString(mixedBinary)
 	if err != nil {
-		t.Fatalf("ParseInfoPlist failed: %v", err)
+		t.Fatal(err)
 	}
-	
-	if identifier != "com.example.testapp" {
-		t.Errorf("Expected identifier 'com.example.testapp', got '%s'", identifier)
+	want := BundleInfo{"org.example.Sample", "2.3.4", "502"}
+	for name, plist := range map[string][]byte{"xml": []byte(mixedXML), "binary": binary} {
+		got, err := ParseInfoPlist(writeApp(t, plist))
+		if err != nil || got != want {
+			t.Errorf("%s: got %+v, %v; want %+v", name, got, err, want)
+		}
 	}
-	
-	if version != "1.2.3" {
-		t.Errorf("Expected version '1.2.3', got '%s'", version)
+	values, err := binaryPlistStrings(binary)
+	if err != nil || values["CFBundleName"] != "Sämple" {
+		t.Errorf("UTF-16 string: got %q, %v", values["CFBundleName"], err)
+	}
+	if _, err := binaryPlistStrings(binary[:len(binary)-1]); err == nil {
+		t.Error("accepted a truncated binary plist")
 	}
 }
 
 func TestParseInfoPlistMissingInfo(t *testing.T) {
-	tmpDir := t.TempDir()
-	appPath := filepath.Join(tmpDir, "TestApp.app")
-	contentsPath := filepath.Join(appPath, "Contents")
-	infoPlistPath := filepath.Join(contentsPath, "Info.plist")
-	
-	if err := os.MkdirAll(contentsPath, 0755); err != nil {
-		t.Fatalf("Failed to create app bundle structure: %v", err)
+	app := writeApp(t, []byte(`<plist version="1.0"><dict><key>CFBundleName</key><string>TestApp</string></dict></plist>`))
+	if _, err := ParseInfoPlist(app); err == nil || err.Error() != "CFBundleIdentifier not found in Info.plist" {
+		t.Errorf("expected missing CFBundleIdentifier, got %v", err)
 	}
-	
-	plistXML := `<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-	<key>CFBundleName</key>
-	<string>TestApp</string>
-</dict>
-</plist>`
-	
-	if err := os.WriteFile(infoPlistPath, []byte(plistXML), 0644); err != nil {
-		t.Fatalf("Failed to write Info.plist: %v", err)
-	}
-	
-	_, _, err := ParseInfoPlist(appPath)
-	if err == nil {
-		t.Fatal("Expected error when CFBundleIdentifier is missing")
-	}
-	
-	if err.Error() != "CFBundleIdentifier not found in Info.plist" {
-		t.Errorf("Expected error about missing CFBundleIdentifier, got: %v", err)
+	if _, err := ParseInfoPlist(t.TempDir()); err == nil {
+		t.Error("accepted a directory without Info.plist")
 	}
 }
 
+// Expected values come from pkgbuild --component on macOS 27.3.
+func TestPackageVersion(t *testing.T) {
+	for short, want := range map[string]string{
+		"":        "0",
+		"2.3.4":   "2.3.4",
+		"1":       "1.0.0",
+		"1.2":     "1.2.0",
+		"1.2.3.4": "1.2.3",
+		"2.5b1":   "2.5.0",
+		"1..2":    "1.0.2",
+		"abc":     "0.0.0",
+		" 3.1":    "0.0.0",
+		"v2":      "0.0.0",
+	} {
+		if got := PackageVersion(short); got != want {
+			t.Errorf("PackageVersion(%q) = %q, want %q", short, got, want)
+		}
+	}
+}

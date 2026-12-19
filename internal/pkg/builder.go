@@ -1,178 +1,247 @@
 package pkg
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
+	"syscall"
+	"time"
+
+	"github.com/virtualpeter/gobom"
 )
 
-// BuildConfig contains configuration for building a package
+// BuildConfig contains configuration for building a package. Set exactly
+// one of InputDir, App and BinaryFile.
 type BuildConfig struct {
-	InputDir        string // Input directory (mutually exclusive with BinaryFile)
-	BinaryFile      string // Binary file path (mutually exclusive with InputDir)
-	BinaryPath      string // Install path for binary relative to InstallLocation (only used with BinaryFile)
+	InputDir        string // Directory whose contents are installed, like pkgbuild --root
+	App             string // Bundle installed by name, like pkgbuild --component
+	BinaryFile      string // Single regular file
+	BinaryPath      string // Install path for BinaryFile relative to InstallLocation
+	ScriptsDir      string // Optional pkgbuild --scripts directory
+	NoXattrs        bool   // Omit AppleDouble sidecars
 	OutputPath      string
 	Identifier      string
 	Version         string
 	InstallLocation string
 }
 
-// Build creates a macOS .pkg file from a directory or binary file
+// Build creates a macOS .pkg file from a directory, bundle or binary file.
+//
+// The source is walked once into an in-memory manifest of metadata. File
+// contents are read once, while writing the payload, which also yields the
+// BOM checksums; nothing is copied unless the mkbom backend needs a tree.
+// With xardoz, the payload is compressed in parallel straight into the
+// package. Sources must not change during the build; a file whose identity,
+// size or modification time changes is rejected.
 func Build(config BuildConfig) error {
-	// Validate configuration
-	if config.InputDir == "" && config.BinaryFile == "" {
-		return fmt.Errorf("either InputDir or BinaryFile must be specified")
-	}
-	if config.InputDir != "" && config.BinaryFile != "" {
-		return fmt.Errorf("InputDir and BinaryFile are mutually exclusive")
-	}
-
-	// Create temporary directory for package contents
-	tmpDir, err := os.MkdirTemp("", "crate-pkg-*")
-	if err != nil {
-		return fmt.Errorf("failed to create temp directory: %w", err)
-	}
-	defer os.RemoveAll(tmpDir)
-
-	var pkgRoot string
-	isBinaryMode := config.BinaryFile != ""
-	if isBinaryMode {
-		// Handle binary file mode - stage binary directly without CLI staging area
-		// For relocatable packages, files are staged relative to install location
-		pkgRoot = filepath.Join(tmpDir, "pkgroot")
-		if err := stageBinaryFile(config.BinaryFile, config.BinaryPath, config.InstallLocation, pkgRoot); err != nil {
-			return fmt.Errorf("failed to stage binary file: %w", err)
-		}
-	} else {
-		// Handle directory mode (existing behavior)
-		pkgRoot = filepath.Join(tmpDir, "pkgroot")
-		if err := copyDirectory(config.InputDir, pkgRoot); err != nil {
-			return fmt.Errorf("failed to copy input directory: %w", err)
+	inputs := 0
+	for _, input := range []string{config.InputDir, config.App, config.BinaryFile} {
+		if input != "" {
+			inputs++
 		}
 	}
+	if inputs != 1 {
+		return fmt.Errorf("specify exactly one of InputDir, App or BinaryFile")
+	}
 
-	// Create Payload
-	payloadPath := filepath.Join(tmpDir, "Payload")
-	numFiles, sizeKB, err := CreatePayload(pkgRoot, payloadPath)
+	var m *manifest
+	var err error
+	switch {
+	case config.BinaryFile != "":
+		m, err = scanBinary(config.BinaryFile, config.BinaryPath)
+	case config.App != "":
+		m, err = scanBundle(config.App)
+	default:
+		m, err = scanDirectory(config.InputDir, true)
+	}
 	if err != nil {
-		return fmt.Errorf("failed to create payload: %w", err)
+		return fmt.Errorf("failed to read package contents: %w", err)
+	}
+	if !config.NoXattrs {
+		if err := m.attachSidecars(); err != nil {
+			return fmt.Errorf("failed to read extended attributes: %w", err)
+		}
+	}
+	bundles, err := m.bundles()
+	if err != nil {
+		return fmt.Errorf("failed to find bundles: %w", err)
+	}
+	if m.component {
+		// pkgbuild --component records only the named bundle, not the
+		// helpers, plug-ins and frameworks inside it.
+		bundles = slices.DeleteFunc(bundles, func(b Bundle) bool {
+			return b.Path != "./"+filepath.Base(filepath.Clean(config.App))
+		})
 	}
 
-	// Create BOM
-	bomPath := filepath.Join(tmpDir, "Bom")
-	if err := GenerateBOM(pkgRoot, bomPath); err != nil {
-		return fmt.Errorf("failed to create BOM: %w", err)
+	mkbom, err := mkbomPath()
+	if err != nil {
+		return err
 	}
-
-	// Create PackageInfo
-	// For binary mode, package should be relocatable
-	packageInfoPath := filepath.Join(tmpDir, "PackageInfo")
-	if err := GeneratePackageInfo(packageInfoPath, config.Identifier, config.Version,
-		config.InstallLocation, numFiles, int(sizeKB), isBinaryMode); err != nil {
-		return fmt.Errorf("failed to create PackageInfo: %w", err)
+	if m.hasSidecars() {
+		// mkbom on the source tree does not emit AppleDouble records.
+		mkbom = ""
 	}
-
-	// Create XAR archive using selected backend
 	backend, backendType, err := GetXARBackend()
 	if err != nil {
 		return fmt.Errorf("failed to get XAR backend: %w", err)
 	}
 
+	// Holds Bom and PackageInfo, plus Payload for libxar and a staged tree
+	// for mkbom.
+	tmpDir, err := os.MkdirTemp("", "crate-pkg-*")
+	if err != nil {
+		return fmt.Errorf("failed to create temp directory: %w", err)
+	}
+	defer removeStaging(tmpDir)
+
+	var scripts *Scripts
+	scriptsPath := ""
+	if config.ScriptsDir != "" {
+		if err := validateScriptsDir(config.ScriptsDir); err != nil {
+			return fmt.Errorf("failed to read scripts: %w", err)
+		}
+		scriptsPath, scripts, err = writeScriptsArchive(config.ScriptsDir, !config.NoXattrs)
+		if err != nil {
+			return fmt.Errorf("failed to archive scripts: %w", err)
+		}
+		defer os.Remove(scriptsPath)
+	}
+
+	infoPath := filepath.Join(tmpDir, "PackageInfo")
+	info := newPackageInfo(config.Identifier, config.Version, config.InstallLocation,
+		PayloadInfo{NumberOfFiles: m.numberOfFiles(), InstallKBytes: m.installKBytes()}, bundles, scripts)
+	if err := WritePackageInfo(infoPath, info); err != nil {
+		return fmt.Errorf("failed to create PackageInfo: %w", err)
+	}
+	bomPath := filepath.Join(tmpDir, "Bom")
+	if mkbom != "" {
+		pkgRoot := filepath.Join(tmpDir, "pkgroot")
+		if err := m.stage(pkgRoot); err != nil {
+			return fmt.Errorf("failed to stage package contents for mkbom: %w", err)
+		}
+		if err := generateWithMkBOM(mkbom, pkgRoot, bomPath); err != nil {
+			return fmt.Errorf("failed to create BOM: %w", err)
+		}
+		if m.component {
+			if err := gobom.ClearRootMode(bomPath); err != nil {
+				return fmt.Errorf("failed to create BOM: %w", err)
+			}
+		}
+		removeStaging(pkgRoot)
+	}
+	payload := func(w io.Writer) error {
+		if err := m.writePayload(w, mkbom == ""); err != nil {
+			return fmt.Errorf("failed to create payload: %w", err)
+		}
+		if mkbom == "" {
+			entries, err := m.bomEntries()
+			if err == nil {
+				err = gobom.WriteEntries(bomPath, entries)
+			}
+			if err != nil {
+				return fmt.Errorf("failed to create BOM: %w", err)
+			}
+		}
+		return nil
+	}
+
 	fmt.Printf("Using XAR backend: %s\n", backendType)
-	if err := backend.Create(tmpDir, config.OutputPath); err != nil {
+	if s, ok := backend.(scriptsStreamer); ok {
+		err = s.StreamScripts(config.OutputPath, payload, bomPath, infoPath, scriptsPath)
+	} else if s, ok := backend.(payloadStreamer); ok && scriptsPath == "" {
+		err = s.Stream(config.OutputPath, payload, bomPath, infoPath)
+	} else {
+		err = writePayloadFile(filepath.Join(tmpDir, "Payload"), payload)
+		if err == nil && scriptsPath != "" {
+			err = copyFile(scriptsPath, filepath.Join(tmpDir, "Scripts"), 0644, time.Now())
+		}
+		if err == nil {
+			err = backend.Create(tmpDir, config.OutputPath)
+		}
+	}
+	if err != nil {
 		return fmt.Errorf("failed to create XAR archive: %w", err)
 	}
-
 	return nil
 }
 
-func copyDirectory(src, dst string) error {
-	return filepath.Walk(src, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return err
+func writePayloadFile(path string, payload func(io.Writer) error) error {
+	f, err := os.Create(path)
+	if err != nil {
+		return fmt.Errorf("failed to create payload file: %w", err)
+	}
+	return errors.Join(payload(f), f.Close())
+}
+
+func removeStaging(dir string) {
+	if os.RemoveAll(dir) == nil {
+		return
+	}
+	// A read-only directory may have prevented removal of its children.
+	// WalkDir visits directories before opening them and never follows links.
+	_ = filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+		if err == nil && d.IsDir() {
+			return os.Chmod(path, 0700)
 		}
-
-		relPath, err := filepath.Rel(src, path)
-		if err != nil {
-			return err
-		}
-
-		dstPath := filepath.Join(dst, relPath)
-
-		if info.IsDir() {
-			return os.MkdirAll(dstPath, info.Mode())
-		}
-
-		return copyFile(path, dstPath)
+		return err
 	})
+	_ = os.RemoveAll(dir)
 }
 
-func copyFile(src, dst string) error {
-	// Ensure destination directory exists
-	dstDir := filepath.Dir(dst)
-	if err := os.MkdirAll(dstDir, 0755); err != nil {
-		return fmt.Errorf("failed to create destination directory: %w", err)
+// excluded reports whether a directory-input entry is left out by default:
+// pkgbuild --root's .svn, CVS and .DS_Store, plus Git and Mercurial
+// metadata. A worktree or submodule's .git is a file, so it is excluded
+// whatever its type.
+func excluded(entry interface {
+	Name() string
+	IsDir() bool
+}) bool {
+	switch entry.Name() {
+	case ".git":
+		return true
+	case ".svn", "CVS", ".hg":
+		return entry.IsDir()
 	}
+	return !entry.IsDir() && entry.Name() == ".DS_Store"
+}
 
-	srcFile, err := os.Open(src)
-	if err != nil {
-		return fmt.Errorf("failed to open source file: %w", err)
+func setMode(path string, mode os.FileMode) error {
+	if err := os.Chmod(path, mode); err != nil {
+		return err
 	}
-	defer srcFile.Close()
-
-	dstFile, err := os.Create(dst)
-	if err != nil {
-		return fmt.Errorf("failed to create destination file: %w", err)
-	}
-	defer dstFile.Close()
-
-	if _, err := io.Copy(dstFile, srcFile); err != nil {
-		return fmt.Errorf("failed to copy file: %w", err)
-	}
-
-	// Copy file mode
-	srcInfo, err := srcFile.Stat()
-	if err == nil {
-		if err := os.Chmod(dst, srcInfo.Mode()); err != nil {
-			return fmt.Errorf("failed to set file mode: %w", err)
+	// Some filesystems silently strip privileged bits even on successful chmod.
+	if mode&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 {
+		info, err := os.Lstat(path)
+		if err != nil {
+			return err
+		}
+		if info.Mode() != mode {
+			return fmt.Errorf("%s: staged mode %v, want %v", path, info.Mode(), mode)
 		}
 	}
-
 	return nil
 }
 
-// stageBinaryFile stages a binary file in the package root
-// For relocatable packages, files are staged relative to the install location
-// If install location is /usr/local/bin, the binary should be at ./crate (not ./usr/local/bin/crate)
-func stageBinaryFile(binaryPath, binaryName, installLocation, pkgRoot string) error {
-	// Determine binary name
-	if binaryName == "" {
-		binaryName = filepath.Base(binaryPath)
+func copyFile(src, dst string, mode os.FileMode, mtime time.Time) error {
+	in, err := os.OpenFile(src, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return err
 	}
-
-	// For relocatable packages, files should be at the root of pkgRoot (relative to install location)
-	// The install location (/usr/local/bin) will be prepended by the installer
-	// So we just need to place the binary as "crate" in pkgRoot
-	stagingPath := binaryName
-
-	// Create full path in pkg root
-	fullPath := filepath.Join(pkgRoot, stagingPath)
-
-	// Ensure pkgRoot exists
-	if err := os.MkdirAll(pkgRoot, 0755); err != nil {
-		return fmt.Errorf("failed to create pkg root: %w", err)
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return errors.Join(err, in.Close())
 	}
-
-	// Copy binary file
-	if err := copyFile(binaryPath, fullPath); err != nil {
-		return fmt.Errorf("failed to copy binary: %w", err)
+	_, err = io.Copy(out, in)
+	if err := errors.Join(err, out.Close(), in.Close()); err != nil {
+		return err
 	}
-
-	// Make binary executable
-	if err := os.Chmod(fullPath, 0755); err != nil {
-		return fmt.Errorf("failed to set binary permissions: %w", err)
+	// Writes can clear setuid and setgid; apply the source mode last.
+	if err := setMode(dst, mode); err != nil {
+		return err
 	}
-
-	return nil
+	return os.Chtimes(dst, mtime, mtime)
 }

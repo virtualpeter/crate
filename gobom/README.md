@@ -4,10 +4,20 @@ A pure Go library and CLI tools for creating and reading macOS BOM (Bill of Mate
 
 ## Overview
 
-`gobom` provides functionality to generate and read BOM files used in macOS package installation. It includes a full implementation of the BOM format based on the bomutils project, making it cross-platform compatible.
+`gobom` reads and writes macOS Installer BOMs using the Go standard library.
+It does not invoke `mkbom` or `lsbom` to generate a BOM.
 
-`Generate` preserves source ownership. Crate uses `WritePackageBOM` to match
-the payload's root:wheel ownership. See the [package format reference](../reference/PKG_FORMAT.md#bom-paths-ownership-and-checksums)
+`Generate` preserves source ownership. `WritePackageBOM` matches a payload's
+root:wheel ownership. `WriteEntries` writes a BOM from an in-memory list of
+`Entry` values instead of a directory, with checksums computed by `Cksum`
+(POSIX `cksum`). Crate uses it to compute every checksum while it writes the
+payload, so each file is read only once. Siblings may be listed in any order;
+`WriteEntries` sorts them and produces the same bytes as scanning the
+equivalent directory. For a fresh native `mkbom` file,
+`NormalizePackageOwners` updates just the UID/GID fields in place.
+`ClearRootMode` sets the root entry's mode to zero, as `pkgbuild --component`
+does, so Installer leaves the install location's permissions unchanged.
+See the [package format reference](../docs/PKG_FORMAT.md#bom-paths-ownership-and-checksums)
 for path ordering, checksum examples and validation with Apple's `lsbom`.
 
 ## Installation
@@ -63,12 +73,6 @@ Create a BOM file from a directory:
 mkbom /path/to/directory output.bom
 ```
 
-With options:
-
-```bash
-mkbom -u 0 -g 80 /path/to/directory output.bom
-```
-
 #### lsbom
 
 List contents of a BOM file:
@@ -91,21 +95,22 @@ lsbom -p "fm/scl" bom-file
 
 ## Features
 
-- **Pure Go implementation**: Full BOM format implementation, no external dependencies
-- **Cross-platform**: Works on Linux, macOS, Windows, and other platforms
-- **CLI tools**: `mkbom` and `lsbom` command-line tools compatible with macOS versions
-- **Full format support**: Implements complete BOM format with tables, indices, and tree structures
+- **Pure Go**: Tested on macOS and Linux without cgo.
+- **Paths**: Regular files, directories and symbolic links, including multi-page trees.
+  Hard-linked regular files share one metadata block and a group in `HLIndex`.
+- **Large files**: Files of 4 GiB or more use the `Size64` index. `ReadBOM` returns
+  the full byte count in `BOMEntry.Size` (`uint64`).
+  Crate's `odc` payload has a separate limit of 8 GiB minus one byte per file.
 - **File checksums**: Uses POSIX `cksum`, including the file length.
 
 ## CLI Tools
 
 ### mkbom
 
-Creates BOM files from directory structures. Compatible with macOS `mkbom` tool.
+Creates a BOM from a directory, preserving source ownership.
 
 **Options:**
-- `-u uid`: Force user ID (default: 0)
-- `-g gid`: Force group ID (default: 0)
+- `-u uid`, `-g gid`: Accepted for compatibility but do not override ownership.
 - `-i`: Treat source as file list (not yet implemented)
 - `-h`: Show help
 
@@ -137,7 +142,19 @@ make test
 make install
 ```
 
+On macOS, run `go test -count=1 -run '^TestWriter' -v .` to compare
+`gobom` output with Apple's `mkbom` using both `lsbom` and `ReadBOM`.
+The `Size64` tests use synthetic file listings by default. Set
+`GOBOM_TEST_LARGE=1` to also checksum a sparse file of 4 GiB plus 123 bytes.
+
+## Acknowledgements
+
+`gobom` draws inspiration from Apple's `mkbom` and `lsbom` tools and the work
+of Fabian Renn and contributors on [bomutils](https://github.com/hogliux/bomutils).
+The reader and writer were written and tested against the output of Apple's
+`mkbom` and `lsbom`.
+
 ## License
 
-MIT
+[MIT](LICENSE)
 

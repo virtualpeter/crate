@@ -2,102 +2,110 @@ package pkg
 
 import (
 	"encoding/xml"
-	"fmt"
 	"os"
 )
 
-// PackageInfo represents the PackageInfo XML structure
+// PackageInfo is the component package metadata read by Installer.
 type PackageInfo struct {
-	XMLName           xml.Name     `xml:"pkg-info"`
-	XMLNs             string       `xml:"xmlns,attr,omitempty"`
-	Overwrite         string       `xml:"overwrite-permissions,attr"`
-	Relocatable       string       `xml:"relocatable,attr"`
-	FormatVersion     string       `xml:"format-version,attr"`
-	Identifier        string       `xml:"identifier,attr"`
-	Version           string       `xml:"version,attr"`
-	InstallLocation   string       `xml:"install-location,attr"`
-	Auth              string       `xml:"auth,attr"`
-	FollowSymLinks    string       `xml:"followSymLinks,attr,omitempty"`
-	PostInstallAction string       `xml:"postinstall-action,attr,omitempty"`
-	VolumeCheck       *VolumeCheck `xml:"volume-check,omitempty"`
-	Payload           PayloadInfo  `xml:"payload"`
+	XMLName            xml.Name    `xml:"pkg-info"`
+	Overwrite          string      `xml:"overwrite-permissions,attr"`
+	Relocatable        string      `xml:"relocatable,attr"`
+	Identifier         string      `xml:"identifier,attr"`
+	PostInstallAction  string      `xml:"postinstall-action,attr"`
+	Version            string      `xml:"version,attr"`
+	FormatVersion      string      `xml:"format-version,attr"`
+	InstallLocation    string      `xml:"install-location,attr"`
+	Auth               string      `xml:"auth,attr"`
+	Payload            PayloadInfo `xml:"payload"`
+	Bundles            []BundleRef `xml:"bundle"`
+	BundleVersion      BundleList  `xml:"bundle-version"`
+	UpgradeBundle      BundleList  `xml:"upgrade-bundle"`
+	UpdateBundle       BundleList  `xml:"update-bundle"`
+	AtomicUpdateBundle BundleList  `xml:"atomic-update-bundle"`
+	StrictIdentifier   BundleList  `xml:"strict-identifier"`
+	Relocate           BundleList  `xml:"relocate"`
+	Scripts            *Scripts    `xml:"scripts,omitempty"`
 }
 
-// VolumeCheck represents volume check configuration
-type VolumeCheck struct {
-	MustClose []string `xml:"must-close,omitempty"`
+// Scripts names the top-level install scripts. pkgbuild on this macOS records
+// preinstall and postinstall; other files in the scripts directory are archived
+// for those scripts to use.
+type Scripts struct {
+	Preinstall  *Script `xml:"preinstall,omitempty"`
+	Postinstall *Script `xml:"postinstall,omitempty"`
 }
 
-// PayloadInfo represents payload metadata
+// Script is one script reference relative to the Scripts archive root.
+type Script struct {
+	File    string `xml:"file,attr"`
+	Timeout string `xml:"timeout,attr,omitempty"`
+}
+
+// PayloadInfo records the payload entry count and estimated installed size.
 type PayloadInfo struct {
-	NumberOfFiles int `xml:"numberOfFiles,attr"`
-	InstallKBytes int `xml:"installKBytes,attr"`
+	NumberOfFiles int   `xml:"numberOfFiles,attr"`
+	InstallKBytes int64 `xml:"installKBytes,attr"`
 }
 
-// GeneratePackageInfo creates a PackageInfo XML file
-// For binary packages, the package should be relocatable
-func GeneratePackageInfo(outputPath, identifier, version, installLocation string, numFiles, sizeKB int, isBinaryMode bool) error {
-	// Determine if package should be relocatable
-	// Binary packages are typically relocatable
-	isRelocatable := "false"
-	if isBinaryMode {
-		isRelocatable = "true"
-		// For relocatable packages, keep the user's install-location (defaults to /usr/local/bin)
-		// Don't override it - Suspicious Package warnings might be due to BOM structure, not install-location
-	}
+// BundleRef describes one bundle in the payload.
+type BundleRef struct {
+	Path         string `xml:"path,attr"`
+	ID           string `xml:"id,attr"`
+	ShortVersion string `xml:"CFBundleShortVersionString,attr,omitempty"`
+	Version      string `xml:"CFBundleVersion,attr,omitempty"`
+}
 
-	pkgInfo := PackageInfo{
-		// Omit XMLNs to match pkgbuild output (simpler XML)
-		Overwrite:       "false", // Default to false to match pkgbuild
-		Relocatable:     isRelocatable,
-		FormatVersion:   "2",
-		Identifier:      identifier,
-		Version:         version,
-		InstallLocation: installLocation,
-		Auth:            "root",
-		FollowSymLinks:  "false", // Match pkgbuild default
-		// Omit PostInstallAction if "none" to match pkgbuild
-		// Omit VolumeCheck to match pkgbuild (empty elements not included)
-		Payload: PayloadInfo{
-			NumberOfFiles: numFiles,
-			InstallKBytes: sizeKB,
-		},
-	}
+// BundleList names the bundles a rule applies to.
+type BundleList struct {
+	Bundles []BundleID `xml:"bundle"`
+}
 
-	file, err := os.Create(outputPath)
+// BundleID refers to a bundle by identifier.
+type BundleID struct {
+	ID string `xml:"id,attr"`
+}
+
+// NewPackageInfo returns pkgbuild's defaults: payload permissions replace
+// existing ones, nothing is relocated, top-level bundles are version-checked
+// and upgraded, and app bundles must keep their identifier.
+func NewPackageInfo(identifier, version, installLocation string, payload PayloadInfo, bundles []Bundle) PackageInfo {
+	return newPackageInfo(identifier, version, installLocation, payload, bundles, nil)
+}
+
+func newPackageInfo(identifier, version, installLocation string, payload PayloadInfo, bundles []Bundle, scripts *Scripts) PackageInfo {
+	info := PackageInfo{
+		Overwrite:         "true",
+		Relocatable:       "false",
+		Identifier:        identifier,
+		PostInstallAction: "none",
+		Version:           version,
+		FormatVersion:     "2",
+		InstallLocation:   installLocation,
+		Auth:              "root",
+		Payload:           payload,
+		Scripts:           scripts,
+	}
+	for _, b := range bundles {
+		info.Bundles = append(info.Bundles, BundleRef{b.Path, b.Identifier, b.ShortVersion, b.Version})
+		id := BundleID{b.Identifier}
+		if !b.Nested {
+			info.BundleVersion.Bundles = append(info.BundleVersion.Bundles, id)
+			info.UpgradeBundle.Bundles = append(info.UpgradeBundle.Bundles, id)
+		}
+		if b.isApp() {
+			info.StrictIdentifier.Bundles = append(info.StrictIdentifier.Bundles, id)
+		}
+	}
+	return info
+}
+
+// WritePackageInfo writes the XML document in a single write so that write
+// and close errors both reach the caller.
+func WritePackageInfo(outputPath string, info PackageInfo) error {
+	doc, err := xml.MarshalIndent(info, "", "    ")
 	if err != nil {
-		return fmt.Errorf("failed to create PackageInfo file: %w", err)
+		return err
 	}
-	defer file.Close()
-
-	// Write PackageInfo manually to match pkgbuild output exactly:
-	// - Specific attribute order
-	// - Payload on separate line
-	// - Self-closing payload tag
-	// - Unix line endings (\n)
-
-	// Write pkg-info opening tag with attributes in the exact order pkgbuild uses:
-	// format-version, identifier, version, relocatable, overwrite-permissions, followSymLinks, install-location, auth
-	fmt.Fprintf(file, `<pkg-info format-version="%s" identifier="%s" version="%s" relocatable="%s" overwrite-permissions="%s" followSymLinks="%s" install-location="%s" auth="%s">`,
-		pkgInfo.FormatVersion,
-		pkgInfo.Identifier,
-		pkgInfo.Version,
-		pkgInfo.Relocatable,
-		pkgInfo.Overwrite,
-		pkgInfo.FollowSymLinks,
-		pkgInfo.InstallLocation,
-		pkgInfo.Auth)
-
-	// Write newline for payload (pkgbuild puts payload on separate line)
-	fmt.Fprintf(file, "\n")
-
-	// Write payload as self-closing tag (pkgbuild uses /> not </payload>)
-	fmt.Fprintf(file, `<payload installKBytes="%d" numberOfFiles="%d"/>`,
-		pkgInfo.Payload.InstallKBytes,
-		pkgInfo.Payload.NumberOfFiles)
-
-	// Write closing tag on new line (no trailing newline to match pkgbuild)
-	fmt.Fprintf(file, "\n</pkg-info>")
-
-	return nil
+	doc = append([]byte(`<?xml version="1.0" encoding="utf-8"?>`+"\n"), doc...)
+	return os.WriteFile(outputPath, append(doc, '\n'), 0666)
 }

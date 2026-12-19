@@ -1,86 +1,10 @@
-.PHONY: build clean test install help
+.PHONY: build test clean
 
-# Binary name
-BINARY_NAME=xardoz
-
-# Build the binary
 build:
-	@echo "Building $(BINARY_NAME)..."
-	@go build -o $(BINARY_NAME) ./cmd/xardoz
-	@echo "Build complete: $(BINARY_NAME)"
+	go build ./...
 
-# Install the binary to GOBIN or ~/go/bin
-install: build
-	@echo "Installing $(BINARY_NAME)..."
-	@go install ./cmd/xardoz
-	@echo "Installation complete"
-
-# Run tests
 test:
-	@echo "Running tests..."
-	@go test ./...
+	go test ./...
 
-# Run tests with coverage
-test-coverage:
-	@echo "Running tests with coverage..."
-	@go test -v -coverprofile=coverage.out ./...
-	@go tool cover -html=coverage.out -o coverage.html
-	@echo "Coverage report generated: coverage.html"
-
-# Clean build artifacts
 clean:
-	@echo "Cleaning build artifacts..."
-	@rm -f $(BINARY_NAME)
-	@rm -f $(BINARY_NAME).exe
-	@rm -f *.test
-	@rm -f *.out
-	@rm -f coverage.html
-	@echo "Clean complete"
-
-# Format code
-fmt:
-	@echo "Formatting code..."
-	@go fmt ./...
-	@echo "Formatting complete"
-
-# Run linter
-lint:
-	@echo "Running linter..."
-	@golangci-lint run || echo "Note: Install golangci-lint for linting (brew install golangci-lint)"
-
-# Build for different platforms
-build-linux:
-	@echo "Building for Linux..."
-	@GOOS=linux GOARCH=amd64 go build -o $(BINARY_NAME)-linux-amd64 ./cmd/xardoz
-	@echo "Linux build complete: $(BINARY_NAME)-linux-amd64"
-
-build-darwin:
-	@echo "Building for macOS..."
-	@GOOS=darwin GOARCH=amd64 go build -o $(BINARY_NAME)-darwin-amd64 ./cmd/xardoz
-	@echo "macOS build complete: $(BINARY_NAME)-darwin-amd64"
-
-build-windows:
-	@echo "Building for Windows..."
-	@GOOS=windows GOARCH=amd64 go build -o $(BINARY_NAME)-windows-amd64.exe ./cmd/xardoz
-	@echo "Windows build complete: $(BINARY_NAME)-windows-amd64.exe"
-
-# Build for all platforms
-build-all: build-linux build-darwin build-windows
-	@echo "All platform builds complete"
-
-# Help target
-help:
-	@echo "Available targets:"
-	@echo "  build          - Build the binary"
-	@echo "  install        - Build and install the binary"
-	@echo "  test           - Run tests"
-	@echo "  test-coverage  - Run tests with coverage report"
-	@echo "  clean          - Remove build artifacts"
-	@echo "  fmt            - Format code"
-	@echo "  lint           - Run linter (requires golangci-lint)"
-	@echo "  build-linux    - Build for Linux"
-	@echo "  build-darwin   - Build for macOS"
-	@echo "  build-windows  - Build for Windows"
-	@echo "  build-all      - Build for all platforms"
-	@echo "  help           - Show this help message"
-
+	rm -f *.test coverage.out coverage.html

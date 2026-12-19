@@ -34,7 +34,7 @@ GOOS=darwin GOARCH=amd64 go build -o crate-darwin-amd64
 
 ### Build Command
 
-Create a macOS `.pkg` installer from a directory or single binary:
+Create a macOS `.pkg` installer from a directory, app bundle or single binary:
 
 ```bash
 # Package a directory
@@ -46,15 +46,27 @@ crate build --binary <binary-file> --output <output.pkg> --id <package-id> [opti
 
 ### Options
 
-- `--inputdir`: Input directory containing files to package (mutually exclusive with `--binary`)
-- `--binary`: Single binary file to package (mutually exclusive with `--inputdir`)
+- `--inputdir`: Input directory containing files to package
+- `--app`: macOS bundle, installed by name inside `--location`, like `pkgbuild --component`. The identifier and version default to `CFBundleIdentifier` and `CFBundleShortVersionString`. XML and binary plists are both supported.
+- `--binary`: Single regular file. Set its executable permissions before packaging.
 - `--binary-path`: Install path for binary (relative to `--location`). Default: binary filename
 - `--output` (required): Output path for the `.pkg` file
 - `--id` (required): Package identifier (e.g., `com.example.app`)
 - `--version`: Package version (default: `1.0.0`)
 - `--location`: Installation location on target system (default: `/usr/local/bin` for binaries, `/usr/local` for directories)
+- `--scripts`: Directory of install scripts. `preinstall` and `postinstall` are recorded in PackageInfo. Every other file in the directory is archived with them so the scripts can use it after Installer unpacks `Scripts`.
+- `--no-xattrs`: Omit AppleDouble `._` sidecars. By default Crate stores extended attributes the way `pkgbuild` does.
 
-**Note**: You must provide either `--inputdir` or `--binary`, but not both.
+Choose exactly one of `--inputdir`, `--app` or `--binary`. Directory trees
+preserve symlink targets (including dangling links), regular-file hard links
+and modification times. Like `pkgbuild --root`, `--inputdir` leaves out
+`.svn` and `CVS` directories and `.DS_Store` files. It also leaves out `.git`
+(directory or file) and `.hg`. Bundles anywhere in the
+payload are recorded with `pkgbuild`'s upgrade and identifier rules.
+
+**Check permissions before building.** Crate preserves source permissions,
+including setuid, setgid and sticky bits, but sets package ownership to
+`root:wheel`. A setuid executable can become setuid-root when installed.
 
 ### Examples
 
@@ -80,7 +92,7 @@ crate build \
 #### Packaging a macOS App Bundle
 
 ```bash
-# Package an app bundle (auto-detects version and id from Info.plist, installs to /Applications by default)
+# Installs /Applications/MyApp.app; id and version come from Info.plist
 crate build \
   --app ./MyApp.app \
   --output MyApp.pkg
@@ -138,53 +150,66 @@ crate build --help
 
 crate builds macOS `.pkg` files by creating the standard package structure:
 
-1. **Payload**: gzip-compressed portable ASCII (`odc`) CPIO with root:wheel ownership.
-2. **Bom**: file paths, modes, ownership, sizes and POSIX `cksum` checksums.
-3. **PackageInfo**: package identity, install location, entry count (including directories and `.`) and uncompressed archive size in whole KiB.
-4. **XAR**: packages these members without compressing `Payload` a second time.
+1. **Payload**: gzip-compressed portable ASCII (`odc`) CPIO with root:wheel ownership. Extended attributes travel as `._` AppleDouble sidecars.
+2. **Bom**: file paths, modes, ownership, sizes and POSIX `cksum` checksums, including sidecar records.
+3. **PackageInfo**: package identity, install location, bundle rules, entry count and estimated installed size, as `pkgbuild` writes them. `--scripts` adds `preinstall` and `postinstall` entries.
+4. **Scripts**: optional gzip odc CPIO of the `--scripts` directory, stored uncompressed in the XAR like `Payload`.
+5. **XAR**: packages these members without compressing `Payload` or `Scripts` a second time.
 
-See the [macOS package format reference](reference/PKG_FORMAT.md) for the
+Crate walks the source once and keeps only its metadata in memory. Each
+file is read once, straight from the source, to write the payload and its
+BOM checksum together. The payload is gzip-compressed on all CPUs and, with
+the Go XAR writer, written directly into the `.pkg`. Nothing is copied to a
+staging directory unless the `mkbom` backend is selected. Chrome (2.3 GB,
+1,945 entries) builds in under 8 seconds on 10 cores, using about 54 MiB of
+memory. Don't modify the source during a build: a file that changes is
+rejected.
+
+See the [macOS package format reference](docs/PKG_FORMAT.md) for the
 byte layouts, a worked example and how to diagnose Installer read errors.
 
 ## Dependencies
 
-The three Go dependencies are local modules (`c1p0`, `gobom`, `xardoz`).
-Keep all three directories beside the root `go.mod`. On macOS, set **both**
-selectors to exercise the Linux code path:
+Crate uses three local Go modules: [c1p0](c1p0/README.md) for CPIO payloads,
+[gobom](gobom/README.md) for bills of materials and [xardoz](xardoz/README.md)
+for XAR containers.
+Keep all three directories beside the root `go.mod`. These Go writers are
+the default on every platform, so a Mac build uses the same code as Linux.
+To use Apple's `xar` and `mkbom` instead, select them explicitly:
 
 ```bash
-CRATE_XAR_BACKEND=xardoz CRATE_BOM_BACKEND=gobom \
+CRATE_XAR_BACKEND=libxar CRATE_BOM_BACKEND=mkbom \
   ./crate build --inputdir ./app --output app.pkg --id com.example.app
 ```
 
-See [backend selection](internal/pkg/BACKENDS.md).
+See [backend selection](internal/pkg/BACKENDS.md) for defaults and options.
 
 ## Project Structure
 
 ```
 crate/
 ├── main.go                    # CLI entry point
+├── docs/PKG_FORMAT.md         # Package format and compatibility checks
 ├── internal/
 │   ├── pkg/                   # Package building logic
 │   │   ├── builder.go        # Main package builder
+│   │   ├── manifest.go       # One-pass source snapshot and streaming payload
+│   │   ├── pgzip.go          # Parallel single-member gzip writer
 │   │   ├── xar_backend.go    # XAR backend abstraction
 │   │   ├── xardoz_backend.go # xardoz backend (pure Go)
 │   │   ├── libxar_backend.go # libxar backend (macOS)
 │   │   ├── bom.go            # BOM file generation
 │   │   ├── payload.go        # Payload (cpio+gzip) creation
 │   │   ├── packageinfo.go    # PackageInfo XML generation
+│   │   ├── bundles.go        # Bundle inference
+│   │   ├── infoplist.go      # XML and binary Info.plist reader
 │   │   └── BACKENDS.md       # Backend selection documentation
 │   └── cmd/
 │       └── build.go          # Build command handler
-├── c1p0/                      # CPIO writers (odc for packages, newc standalone)
+├── c1p0/                      # Installer-only odc CPIO writer
 ├── gobom/                     # Go BOM reader and writer
 ├── compat_darwin_test.go      # Apple vs Crate integration tests
-├── xardoz/                    # XAR library module (separate module)
-│   ├── xar.go                # XAR archive creation
-│   ├── cmd/
-│   │   └── xardoz/
-│   │       └── main.go       # xardoz CLI tool
-│   └── go.mod
+├── xardoz/                    # Installer-only XAR writer
 ├── go.mod
 └── README.md
 ```
@@ -223,9 +248,13 @@ go run . build --inputdir ./testdata --output test.pkg --id com.example.test
 
 ## Limitations
 
+- **Payload**: Maximum file size is 8 GiB minus one byte. Devices, sockets and FIFOs are unsupported.
 - **Signing**: Packages are unsigned. Distribution signing (`productsign`) and notarization are separate steps.
-- **Install Scripts**: Pre-install and post-install scripts are not currently supported (can be added in future versions).
-- **Distribution Packages**: Currently creates component packages. Distribution packages (`.pkg` with multiple components) are not supported yet.
+- **Install Scripts**: `--scripts` archives the directory and records `preinstall` and `postinstall`. Bundle-specific component-plist scripts are not supported.
+- **Distribution Packages**: Crate builds single-component packages only.
+- **Options**: No `--filter`, `--ownership`, `--component-plist`, `--nopayload` or newer compression formats.
+- **Metadata**: Ownership is always `root:wheel`. ACLs are not packaged. Extended attributes and resource forks are stored as AppleDouble sidecars unless `--no-xattrs` is set. Linux builds can read `user.*` attributes only.
+- **Installation**: The tests read and extract packages without installing them. Check first installs and upgrades on a disposable Mac or VM.
 
 ## Testing Generated Packages
 
@@ -239,13 +268,15 @@ installer -showChoicesXML -pkg yourpackage.pkg
 ```
 
 Check the actual path list: `pkgutil` can print a CPIO error and exit zero.
-The automated tests also extract and compare files, BOM entries and metadata
-for a single executable and a nested directory. These checks verify parsing
-and extraction, not installation, Gatekeeper approval or signing.
+The tests use `pkgutil --expand-full` to compare bytes, link targets and
+shared inodes with the source. They check modes and ownership in both the
+payload and BOM, including privileged bits, without installing anything.
+These checks do not verify Gatekeeper approval or signing.
 
 ## License
 
-MIT
+[MIT](LICENSE). Binary releases must also include the Go notices listed in
+[NOTICE](NOTICE).
 
 ## Contributing
 

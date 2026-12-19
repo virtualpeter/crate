@@ -1,33 +1,27 @@
 package pkg
 
-import (
-	"compress/gzip"
-	"fmt"
-	"os"
+import "io"
 
-	"github.com/virtualpeter/c1p0"
-)
+// CreatePayload writes a gzip-compressed odc CPIO archive of a directory and
+// returns its entry count, including ".".
+func CreatePayload(inputDir, outputPath string) (int, error) {
+	m, err := scanDirectory(inputDir, false)
+	if err != nil {
+		return 0, err
+	}
+	if err := writePayloadFile(outputPath, func(w io.Writer) error { return m.writePayload(w, false) }); err != nil {
+		return 0, err
+	}
+	return len(m.nodes), nil
+}
 
-// CreatePayload creates a gzip-compressed cpio archive from a directory
-func CreatePayload(inputDir, outputPath string) (int, int64, error) {
-	outputFile, err := os.Create(outputPath)
+// InstallKBytes estimates a directory's installed size as pkgbuild does; see
+// manifest.installKBytes. With component, the root is not counted.
+func InstallKBytes(root string, component bool) (int64, error) {
+	m, err := scanDirectory(root, false)
 	if err != nil {
-		return 0, 0, fmt.Errorf("failed to create payload file: %w", err)
+		return 0, err
 	}
-	gzWriter := gzip.NewWriter(outputFile)
-	gzWriter.Header.OS = 3 // Unix
-	count, size, err := c1p0.CreatePackageArchive(inputDir, gzWriter)
-	gzipErr := gzWriter.Close()
-	fileErr := outputFile.Close()
-	if err != nil {
-		return 0, 0, fmt.Errorf("failed to create cpio archive: %w", err)
-	}
-	if gzipErr != nil {
-		return 0, 0, gzipErr
-	}
-	if fileErr != nil {
-		return 0, 0, fileErr
-	}
-	// pkgbuild reports whole KiB of uncompressed, block-padded CPIO.
-	return count, size / 1024, nil
+	m.component = component
+	return m.installKBytes(), nil
 }

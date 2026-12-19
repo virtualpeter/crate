@@ -81,7 +81,7 @@ test: deps-test
 # Explicitly require a Mac: a skipped suite is not evidence of compatibility.
 test-compat:
 	@test "$$(uname -s)" = Darwin || { echo "test-compat requires macOS"; exit 1; }
-	go test -count=1 -tags=compat -run '^TestPackageCompatibility$$' -v .
+	go test -count=1 -tags=compat -run '^(TestPackageCompatibility|TestScriptsCompatibility)$$' -v .
 
 test-compat-linux: export CRATE_TEST_LINUX=1
 test-compat-linux: test-compat

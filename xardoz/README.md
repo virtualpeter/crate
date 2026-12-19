@@ -1,127 +1,75 @@
 # xardoz
 
-A pure Go library and CLI tool for creating XAR archives, compatible with macOS `.pkg` installer files.
+`xardoz` writes the outer XAR container of an unsigned macOS Installer
+component package. It uses only the Go standard library and runs on Linux
+and macOS without cgo or native XAR tools.
 
-## Overview
+## Write a package
 
-XAR (eXtensible ARchiver) is the archive format used by macOS `.pkg` installer packages. `xardoz` provides a pure Go implementation that can create XAR archives without requiring macOS-specific tools, making it suitable for cross-platform development and CI/CD pipelines.
+`Create(inputDir, outputPath string) error` reads three nonempty regular
+files from the input directory:
 
-## Features
-
-- Pure Go implementation (no CGO dependencies)
-- Creates XAR archives compatible with macOS `.pkg` files
-- Cross-platform support (runs on Linux, macOS, Windows, etc.)
-- CLI tool for creating XAR archives
-- Library API for programmatic use
-
-## Installation
-
-### As a Library
-
-```bash
-go get github.com/virtualpeter/xardoz
-```
-
-### As a CLI Tool
-
-```bash
-git clone <repository>
-cd xardoz
-go build -o xardoz ./cmd/xardoz
-```
-
-## Usage
-
-### CLI
-
-Create a XAR archive from a directory containing package files:
-
-```bash
-xardoz --input ./package-contents --output package.pkg
-```
-
-The input directory should contain:
-- `Bom` - Bill of Materials file
-- `PackageInfo` - Package metadata XML
-- `Payload` - Compressed CPIO archive of files
-
-**Options:**
-- `--input DIR` - Input directory containing files to package (required)
-- `--output FILE` - Output XAR archive file path (required)
-- `--help` - Show help message
-- `--version` - Show version information
-
-### Library API
+- `Bom`: the bill of materials, stored compressed (`application/x-gzip`).
+- `PackageInfo`: the component's XML metadata, stored compressed (`application/x-gzip`).
+- `Payload`: a gzip stream containing portable ASCII (`odc`) CPIO, stored verbatim (`application/octet-stream`).
+- `Scripts`: optional gzip odc CPIO of install scripts, stored verbatim like `Payload`.
 
 ```go
 import "github.com/virtualpeter/xardoz"
 
-// Create a XAR archive
-err := xardoz.Create("/path/to/input/dir", "/path/to/output.pkg")
-if err != nil {
-    log.Fatal(err)
+func packageStagedFiles() error {
+    return xardoz.Create("./staged", "./example.pkg")
 }
 ```
 
-## XAR Format
+Other directory entries are ignored. `Create` rejects symlinks and special
+files as members, and fails if a member's size changes while it is copied.
+It checks the files and the bytes it writes, not the internal BOM, XML or
+CPIO formats. Use [Crate](../README.md) to generate those members from an
+app, directory or binary.
 
-XAR archives have the following structure:
+## Stream the payload
 
-1. **Header** (28 bytes):
-   - Magic number: `xar!`
-   - Header size
-   - Version
-   - Compressed and uncompressed TOC lengths (64 bits each)
-   - Checksum algorithm (32 bits, SHA-1 for this writer)
+`NewWriter(outputPath)` returns a `Writer`. Everything written to it is
+`Payload`, which goes straight into the package and is hashed on the way, so
+a payload of any size is never staged, copied or held in memory. `Finish`
+then stores an optional `Scripts` reader and compresses `Bom` and
+`PackageInfo`, which can be produced after the payload, and publishes the
+package. `Abort` discards it.
 
-2. **TOC** (zlib-compressed XML):
-   - File metadata
-   - File offsets and sizes
-   - Checksums
-
-3. **Heap**:
-   - SHA-1 digest of the compressed TOC at heap offset zero
-   - Unmodified file contents starting at heap offset 20. The `Payload`
-     member is already gzip-compressed and must not be compressed again.
-
-See the [package format reference](../reference/PKG_FORMAT.md#xar-header-toc-and-heap)
-for byte offsets, digest inputs and how to check an archive on macOS.
-
-## Project Structure
-
-```
-xardoz/
-├── go.mod              # Go module definition
-├── xar.go              # Core XAR implementation
-├── cmd/
-│   └── xardoz/
-│       └── main.go     # CLI tool
-└── README.md           # This file
+```go
+w, err := xardoz.NewWriter("./example.pkg")
+if err != nil {
+    return err
+}
+if err := writeGzipPayload(w); err != nil {
+    return errors.Join(err, w.Abort())
+}
+return w.Finish(bom, packageInfo)
 ```
 
-## Development
+To make this possible, the table of contents has a fixed size, so `Payload`
+always starts at the same offset. The heap order is `Payload`, `Bom`,
+`PackageInfo`. Apple's readers use the offsets, not the order.
 
-Build the CLI tool:
+The output directory must exist. The destination must be absent or a regular
+file. On macOS and Linux, `Finish` syncs and closes the new package before
+atomically replacing the destination. If the build fails or is aborted, an
+existing package is left intact.
 
-```bash
-go build -o xardoz ./cmd/xardoz
-```
+## Testing and format references
 
-Run tests:
+Run `go test ./...` here for wire-format, input and write-failure tests.
+From Crate's root, `make test-compat` checks against the macOS tools and
+`make test-compat-linux` adds packages built on Linux. The
+[package format reference](../docs/PKG_FORMAT.md#xar-header-toc-and-heap)
+describes the 28-byte header, the fixed-size stored TOC, heap-relative
+offsets and SHA-1 digests, including how to test a stored member larger
+than 4 GiB. The digests are format checksums, not signatures.
 
-```bash
-go test ./...
-```
-
-## Related Projects
-
-- **crate** - macOS `.pkg` builder that uses xardoz for XAR archive creation
+Thanks to Rob Braun and the original XAR contributors. Apple's `xar(1)`
+and the macOS SDK's `xar/xar.h` are the format references for this writer.
 
 ## License
 
-[License information]
-
-## Contributing
-
-Contributions are welcome! Please feel free to submit a Pull Request.
-
+[MIT](LICENSE)

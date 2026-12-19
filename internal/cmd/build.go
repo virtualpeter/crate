@@ -4,7 +4,6 @@ import (
 	"crate/internal/pkg"
 	"flag"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,20 +13,24 @@ import (
 func BuildCommand(args []string) error {
 	fs := flag.NewFlagSet("build", flag.ExitOnError)
 	var (
-		inputDir       = fs.String("inputdir", "", "Input directory to package")
-		binary         = fs.String("binary", "", "Single binary file to package")
-		app            = fs.String("app", "", "macOS .app bundle to package (reads Info.plist for version and id)")
-		output         = fs.String("output", "", "Output .pkg file path")
-		identifier     = fs.String("id", "", "Package identifier (e.g., com.example.app). Auto-detected from Info.plist if --app is used")
-		version        = fs.String("version", "1.0.0", "Package version. Auto-detected from Info.plist if --app is used")
+		inputDir        = fs.String("inputdir", "", "Directory whose contents are installed at --location")
+		binary          = fs.String("binary", "", "Single binary file to package")
+		app             = fs.String("app", "", "macOS bundle installed by name inside --location (reads Info.plist for version and id)")
+		output          = fs.String("output", "", "Output .pkg file path")
+		identifier      = fs.String("id", "", "Package identifier (e.g., com.example.app). Defaults to CFBundleIdentifier with --app")
+		version         = fs.String("version", "1.0.0", "Package version. Defaults to CFBundleShortVersionString with --app")
 		installLocation = fs.String("location", "", "Installation location (default: /Applications for --app, /usr/local/bin for --binary, /usr/local for --inputdir)")
-		binaryPath     = fs.String("binary-path", "", "Install path for binary (relative to --location). Default: binary filename")
+		binaryPath      = fs.String("binary-path", "", "Install path for binary (relative to --location). Default: binary filename")
+		scripts         = fs.String("scripts", "", "Directory of install scripts and helper files, like pkgbuild --scripts")
+		noXattrs        = fs.Bool("no-xattrs", false, "Omit AppleDouble extended-attribute sidecars")
 	)
 
 	fs.Usage = func() {
 		fmt.Fprintf(os.Stderr, "Usage: crate build [OPTIONS]\n\n")
 		fmt.Fprintf(os.Stderr, "Options:\n")
 		fs.PrintDefaults()
+		fmt.Fprintf(os.Stderr, "\n  --scripts packs preinstall, postinstall and any helper files for those scripts.\n")
+		fmt.Fprintf(os.Stderr, "  Extended attributes are stored as ._ AppleDouble sidecars unless --no-xattrs is set.\n")
 		fmt.Fprintf(os.Stderr, "\nExamples:\n")
 		fmt.Fprintf(os.Stderr, "  # Package a macOS app bundle (auto-detects version and id from Info.plist):\n")
 		fmt.Fprintf(os.Stderr, "  crate build --app ./MyApp.app --output MyApp.pkg\n\n")
@@ -40,19 +43,15 @@ func BuildCommand(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	
-	// Validate that exactly one input method is provided
+	set := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+
 	inputCount := 0
-	if *inputDir != "" {
-		inputCount++
+	for _, input := range []string{*inputDir, *binary, *app} {
+		if input != "" {
+			inputCount++
+		}
 	}
-	if *binary != "" {
-		inputCount++
-	}
-	if *app != "" {
-		inputCount++
-	}
-	
 	if inputCount == 0 {
 		return fmt.Errorf("one of --app, --inputdir, or --binary is required")
 	}
@@ -62,61 +61,36 @@ func BuildCommand(args []string) error {
 	if *output == "" {
 		return fmt.Errorf("--output is required")
 	}
-	
-	var inputAbs string
-	var err error
-	
-	// Handle app bundle - extract metadata from Info.plist
-	if *app != "" {
-		appAbs, err := filepath.Abs(*app)
+
+	var config pkg.BuildConfig
+	switch {
+	case *app != "":
+		appAbs, err := directory(*app, "--app")
 		if err != nil {
-			return fmt.Errorf("invalid app path: %w", err)
+			return err
 		}
-		
-		info, err := os.Stat(appAbs)
-		if err != nil {
-			return fmt.Errorf("app bundle does not exist: %w", err)
-		}
-		if !info.IsDir() {
-			return fmt.Errorf("--app must be a directory (a .app bundle), not a file")
-		}
-		
-		// Parse Info.plist to get version and identifier
-		appVersion, appID, err := pkg.ParseInfoPlist(appAbs)
+		info, err := pkg.ParseInfoPlist(appAbs)
 		if err != nil {
 			return fmt.Errorf("failed to parse Info.plist: %w", err)
 		}
-		
-		// Use values from Info.plist if not explicitly provided
-		if *identifier == "" {
-			*identifier = appID
+		if !set["id"] {
+			*identifier = info.Identifier
 		}
-		if *version == "1.0.0" || *version == "" {
-			// Use version from Info.plist if not explicitly set
-			*version = appVersion
+		if !set["version"] {
+			*version = pkg.PackageVersion(info.ShortVersion)
 		}
-		
-		// Default location to /Applications for app bundles
-		if *installLocation == "" {
+		if !set["location"] {
 			*installLocation = "/Applications"
 		}
-		
-		// Use app bundle as input directory
-		inputAbs = appAbs
-	}
-	
-	// Handle binary input
-	if *binary != "" {
-		// Default location to /usr/local/bin for binaries
-		if *installLocation == "" {
+		config.App = appAbs
+	case *binary != "":
+		if !set["location"] {
 			*installLocation = "/usr/local/bin"
 		}
 		binaryAbs, err := filepath.Abs(*binary)
 		if err != nil {
 			return fmt.Errorf("invalid binary path: %w", err)
 		}
-
-		// Check if binary exists and is a file
 		info, err := os.Stat(binaryAbs)
 		if err != nil {
 			return fmt.Errorf("binary file does not exist: %w", err)
@@ -124,32 +98,22 @@ func BuildCommand(args []string) error {
 		if info.IsDir() {
 			return fmt.Errorf("--binary must be a file, not a directory (use --inputdir for directories)")
 		}
-
-		// Pass binary directly to builder - no staging area needed in CLI
-		// Builder will handle creating the correct directory structure
-		inputAbs = binaryAbs
-	} else if *inputDir != "" {
-		// Handle directory input
-		// Default location to /usr/local for directories
-		if *installLocation == "" {
+		config.BinaryFile = binaryAbs
+		config.BinaryPath = filepath.Base(binaryAbs)
+		if *binaryPath != "" {
+			config.BinaryPath = *binaryPath
+		}
+	default:
+		if !set["location"] {
 			*installLocation = "/usr/local"
 		}
-		
-		inputAbs, err = filepath.Abs(*inputDir)
+		dirAbs, err := directory(*inputDir, "--inputdir")
 		if err != nil {
-			return fmt.Errorf("invalid input directory path: %w", err)
+			return err
 		}
-
-		info, err := os.Stat(inputAbs)
-		if err != nil {
-			return fmt.Errorf("input directory does not exist: %w", err)
-		}
-		if !info.IsDir() {
-			return fmt.Errorf("--inputdir must be a directory, not a file (use --binary for single files)")
-		}
+		config.InputDir = dirAbs
 	}
-	
-	// Validate identifier is set (should be set by now, unless user explicitly wants to override)
+
 	if *identifier == "" {
 		return fmt.Errorf("--id is required (or use --app to auto-detect from Info.plist)")
 	}
@@ -158,37 +122,20 @@ func BuildCommand(args []string) error {
 	if err != nil {
 		return fmt.Errorf("invalid output path: %w", err)
 	}
-
-	// Ensure output has .pkg extension
 	if !strings.HasSuffix(outputAbs, ".pkg") {
 		outputAbs += ".pkg"
 	}
-
-	// Build configuration
-	var config pkg.BuildConfig
-	if *binary != "" {
-		// Binary mode - pass binary directly
-		binaryName := filepath.Base(inputAbs)
-		if *binaryPath != "" {
-			binaryName = *binaryPath
+	config.OutputPath = outputAbs
+	config.Identifier = *identifier
+	config.Version = *version
+	config.InstallLocation = *installLocation
+	config.NoXattrs = *noXattrs
+	if *scripts != "" {
+		scriptsAbs, err := directory(*scripts, "--scripts")
+		if err != nil {
+			return err
 		}
-		config = pkg.BuildConfig{
-			BinaryFile:      inputAbs,
-			BinaryPath:      binaryName,
-			OutputPath:      outputAbs,
-			Identifier:      *identifier,
-			Version:         *version,
-			InstallLocation: *installLocation,
-		}
-	} else {
-		// Directory mode (existing behavior)
-		config = pkg.BuildConfig{
-			InputDir:        inputAbs,
-			OutputPath:      outputAbs,
-			Identifier:      *identifier,
-			Version:         *version,
-			InstallLocation: *installLocation,
-		}
+		config.ScriptsDir = scriptsAbs
 	}
 
 	fmt.Printf("Building package %s version %s...\n", *identifier, *version)
@@ -200,38 +147,17 @@ func BuildCommand(args []string) error {
 	return nil
 }
 
-// copyFile copies a file from src to dst
-func copyFile(src, dst string) error {
-	srcFile, err := os.Open(src)
+func directory(path, flag string) (string, error) {
+	abs, err := filepath.Abs(path)
 	if err != nil {
-		return fmt.Errorf("failed to open source file: %w", err)
+		return "", fmt.Errorf("invalid %s path: %w", flag, err)
 	}
-	defer srcFile.Close()
-
-	// Ensure destination directory exists
-	dstDir := filepath.Dir(dst)
-	if err := os.MkdirAll(dstDir, 0755); err != nil {
-		return fmt.Errorf("failed to create destination directory: %w", err)
-	}
-
-	dstFile, err := os.Create(dst)
+	info, err := os.Stat(abs)
 	if err != nil {
-		return fmt.Errorf("failed to create destination file: %w", err)
+		return "", fmt.Errorf("%s does not exist: %w", flag, err)
 	}
-	defer dstFile.Close()
-
-	if _, err := io.Copy(dstFile, srcFile); err != nil {
-		return fmt.Errorf("failed to copy file: %w", err)
+	if !info.IsDir() {
+		return "", fmt.Errorf("%s must be a directory", flag)
 	}
-
-	// Copy file mode
-	srcInfo, err := srcFile.Stat()
-	if err == nil {
-		if err := os.Chmod(dst, srcInfo.Mode()); err != nil {
-			return fmt.Errorf("failed to set file mode: %w", err)
-		}
-	}
-
-	return nil
+	return abs, nil
 }
-

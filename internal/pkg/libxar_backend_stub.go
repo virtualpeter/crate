@@ -1,18 +1,10 @@
 //go:build !darwin || xardoz
-// +build !darwin xardoz
 
 package pkg
 
-import (
-	"fmt"
-)
+import "errors"
 
-// libxarBackend implements XARBackend using macOS libxar (stub for non-macOS builds)
-type libxarBackend struct{}
-
-// NewLibxarBackend creates a new libxar-based XAR backend
-// Returns error if libxar is not available (e.g., not on macOS or not installed)
+// NewLibxarBackend is unavailable outside native-enabled macOS builds.
 func NewLibxarBackend() (XARBackend, error) {
-	return nil, fmt.Errorf("libxar backend is not available (requires macOS and libxar build tag)")
+	return nil, errors.New("libxar requires macOS and a build without the xardoz tag")
 }
-
