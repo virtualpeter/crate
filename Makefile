@@ -16,7 +16,7 @@ build-fast:
 	@echo "Build complete: $(BINARY_NAME)"
 
 # Dependent modules (using replace directives)
-DEPS := c1p0 gobom xardoz
+DEPS := c1p0 gobom pbzx xardoz
 
 # Ensure all dependent modules are up to date
 deps-tidy:
@@ -81,7 +81,7 @@ test: deps-test
 # Explicitly require a Mac: a skipped suite is not evidence of compatibility.
 test-compat:
 	@test "$$(uname -s)" = Darwin || { echo "test-compat requires macOS"; exit 1; }
-	go test -count=1 -tags=compat -run '^(TestPackageCompatibility|TestScriptsCompatibility)$$' -v .
+	go test -count=1 -tags=compat -run '^(TestPackageCompatibility|TestScriptsCompatibility|TestPbzxCompatibility|TestRulesCompatibility)$$' -v .
 
 test-compat-linux: export CRATE_TEST_LINUX=1
 test-compat-linux: test-compat

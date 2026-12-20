@@ -5,10 +5,12 @@ package main_test
 import (
 	"bytes"
 	"compress/gzip"
+	"encoding/binary"
 	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
+	"math/rand"
 	"os"
 	"os/exec"
 	"path"
@@ -343,6 +345,216 @@ func extractXAR(t *testing.T, path string) string {
 	cmd.Dir = dir
 	run(t, cmd)
 	return dir
+}
+
+// compressibleBytes is deterministic, structured data that xz shrinks well.
+func compressibleBytes(n int, seed int64) []byte {
+	r := rand.New(rand.NewSource(seed))
+	words := make([][]byte, 500)
+	for i := range words {
+		words[i] = make([]byte, 3+r.Intn(12))
+		r.Read(words[i])
+	}
+	b := make([]byte, 0, n+64)
+	for len(b) < n {
+		b = append(b, words[int(r.ExpFloat64()*60)%len(words)]...)
+		if r.Intn(8) == 0 {
+			b = append(b, byte(r.Intn(256)))
+		}
+	}
+	return b[:n]
+}
+
+type pbzxChunk struct{ size, stored uint64 }
+
+// pbzxChunks reads the chunk table of a pbzx payload.
+func pbzxChunks(t *testing.T, payload []byte) (chunkSize uint64, chunks []pbzxChunk) {
+	t.Helper()
+	if len(payload) < 12 || string(payload[:4]) != "pbzx" {
+		t.Fatalf("payload is not pbzx: %q", payload[:min(len(payload), 8)])
+	}
+	chunkSize = binary.BigEndian.Uint64(payload[4:])
+	for rest := payload[12:]; len(rest) > 0; {
+		c := pbzxChunk{binary.BigEndian.Uint64(rest), binary.BigEndian.Uint64(rest[8:])}
+		chunks = append(chunks, c)
+		rest = rest[16+c.stored:]
+	}
+	return
+}
+
+func withoutSidecarLines(lines []string) []string {
+	return slices.DeleteFunc(slices.Clone(lines), func(l string) bool {
+		name, _, _ := strings.Cut(l, "\t")
+		return strings.HasPrefix(path.Base(name), "._")
+	})
+}
+
+// TestPbzxCompatibility compares Crate's pbzx packages with pkgbuild
+// --compression latest on a payload that spans two chunks and holds both
+// compressible and incompressible data. CRATE_TEST_LINUX=1 adds a
+// CGO_ENABLED=0 Linux build.
+func TestPbzxCompatibility(t *testing.T) {
+	work := t.TempDir()
+	linux := os.Getenv("CRATE_TEST_LINUX") == "1"
+	if linux {
+		src, err := os.Getwd()
+		check(t, err)
+		work, err = os.MkdirTemp(src, ".crate-pbzx-")
+		check(t, err)
+		t.Cleanup(func() { os.RemoveAll(work) })
+		t.Log(run(t, podman(work, "-v", src+":/src:ro", "-w", "/src", "-e", "CGO_ENABLED=0",
+			linuxImage, "sh", "-ec", "go build -o /work/crate-linux .")))
+	}
+	cli := filepath.Join(work, "crate")
+	run(t, exec.Command("go", "build", "-o", cli, "."))
+
+	root := filepath.Join(work, "root")
+	check(t, os.MkdirAll(filepath.Join(root, "share", "data"), 0755))
+	check(t, os.WriteFile(filepath.Join(root, "hello"), []byte("#!/bin/sh\necho hello\n"), 0755))
+	check(t, os.WriteFile(filepath.Join(root, "share", "data", "big.bin"), compressibleBytes(20<<20, 1), 0644))
+	random := make([]byte, 1<<20)
+	rand.New(rand.NewSource(2)).Read(random)
+	check(t, os.WriteFile(filepath.Join(root, "share", "random.bin"), random, 0644))
+	check(t, os.WriteFile(filepath.Join(root, "share", "empty"), nil, 0644))
+	check(t, os.Symlink("hello", filepath.Join(root, "alias")))
+
+	const minOS = "26.0"
+	ref := filepath.Join(work, "apple.pkg")
+	run(t, exec.Command("/usr/bin/pkgbuild", "--compression", "latest", "--min-os-version", minOS, "--root", root,
+		"--identifier", identifier, "--version", version, "--install-location", location, ref))
+	args := func(base, output string) []string {
+		return []string{"build", "--inputdir", filepath.Join(base, "root"), "--output", filepath.Join(base, output),
+			"--id", identifier, "--version", version, "--location", location, "--compression", "latest", "--min-os-version", minOS}
+	}
+	builds := map[string]*exec.Cmd{"crate": exec.Command(cli, args(work, "crate.pkg")...)}
+	if linux {
+		builds["linux"] = podman(work, append([]string{linuxImage, "/work/crate-linux"}, args("/work", "linux.pkg")...)...)
+	}
+	for key, cmd := range builds {
+		t.Log(key, run(t, cmd))
+	}
+
+	var paths []string
+	check(t, filepath.WalkDir(root, func(p string, entry os.DirEntry, err error) error {
+		if err == nil {
+			paths = append(paths, "."+strings.TrimPrefix(p, root))
+		}
+		return err
+	}))
+	slices.Sort(paths)
+
+	describe := func(pkgPath string) (bom []string, info pkg.PackageInfo, chunks []pbzxChunk, expanded string) {
+		members := extractXAR(t, pkgPath)
+		var chunkSize uint64
+		chunkSize, chunks = pbzxChunks(t, read(t, filepath.Join(members, "Payload")))
+		if chunkSize != 16<<20 {
+			t.Errorf("%s: chunk size %d", pkgPath, chunkSize)
+		}
+		bom = withoutSidecarLines(strings.Split(run(t, exec.Command("/usr/bin/lsbom", filepath.Join(members, "Bom"))), "\n"))
+		slices.Sort(bom)
+		check(t, xml.Unmarshal(read(t, filepath.Join(members, "PackageInfo")), &info))
+		info = normalize(info)
+		out := run(t, exec.Command("/usr/sbin/pkgutil", "--payload-files", pkgPath))
+		got := withoutSidecarLines(strings.Split(out, "\n"))
+		slices.Sort(got)
+		if !slices.Equal(got, paths) {
+			t.Errorf("%s: pkgutil --payload-files: got %q, want %q", pkgPath, got, paths)
+		}
+		expanded = filepath.Join(t.TempDir(), "full")
+		run(t, exec.Command("/usr/sbin/pkgutil", "--expand-full", pkgPath, expanded))
+		checkExtraction(t, filepath.Join(expanded, "Payload"), root, paths)
+		checkInstaller(t, pkgPath)
+		return
+	}
+	wantBOM, wantInfo, wantChunks, wantTree := describe(ref)
+	if wantInfo.MinimumSystem != minOS {
+		t.Fatalf("pkgbuild recorded minimumSystemVersion %q", wantInfo.MinimumSystem)
+	}
+	wantInfo.Payload = pkg.PayloadInfo{}
+	for key := range builds {
+		t.Run(key, func(t *testing.T) {
+			pkgPath := filepath.Join(work, key+".pkg")
+			bom, info, chunks, tree := describe(pkgPath)
+			if !slices.Equal(bom, wantBOM) {
+				t.Errorf("lsbom: got %q, pkgbuild %q", bom, wantBOM)
+			}
+			info.Payload = pkg.PayloadInfo{}
+			if !reflect.DeepEqual(info, wantInfo) {
+				t.Errorf("PackageInfo:\ngot      %+v\npkgbuild %+v", info, wantInfo)
+			}
+			if len(chunks) != len(wantChunks) {
+				t.Errorf("%d chunks, pkgbuild has %d", len(chunks), len(wantChunks))
+			}
+			var crateTotal, appleTotal uint64
+			for i, c := range chunks {
+				crateTotal += c.stored
+				if key == "crate" && i < len(wantChunks) && c.size != wantChunks[i].size {
+					t.Errorf("chunk %d holds %d bytes, pkgbuild %d", i, c.size, wantChunks[i].size)
+				}
+			}
+			for _, c := range wantChunks {
+				appleTotal += c.stored
+			}
+			t.Logf("payload: Crate %d bytes in %d chunks, pkgbuild %d", crateTotal, len(chunks), appleTotal)
+			if crateTotal > appleTotal+appleTotal/20 {
+				t.Errorf("payload is more than 5%% larger than pkgbuild's")
+			}
+			run(t, exec.Command("/usr/bin/diff", "-r", "-x", "._*", filepath.Join(wantTree, "Payload"), filepath.Join(tree, "Payload")))
+		})
+	}
+}
+
+// TestRulesCompatibility compares Crate's bundle rule flags with the same
+// settings in a pkgbuild --component-plist, and checks that Installer reads
+// the PackageInfo attributes pkgbuild has no option for.
+func TestRulesCompatibility(t *testing.T) {
+	t.Setenv("CRATE_XAR_BACKEND", "xardoz")
+	t.Setenv("CRATE_BOM_BACKEND", "gobom")
+	work := t.TempDir()
+	root := filepath.Join(work, "root")
+	contents := filepath.Join(root, "Sample.app", "Contents")
+	check(t, os.MkdirAll(filepath.Join(contents, "MacOS"), 0755))
+	check(t, os.WriteFile(filepath.Join(contents, "MacOS", "Sample"), []byte("#!/bin/sh\n"), 0755))
+	check(t, os.WriteFile(filepath.Join(contents, "Info.plist"), []byte(appPlist), 0644))
+	cli := filepath.Join(work, "crate")
+	run(t, exec.Command("go", "build", "-o", cli, "."))
+
+	componentPlist := filepath.Join(work, "component.plist")
+	run(t, exec.Command("/usr/bin/pkgbuild", "--analyze", "--root", root, componentPlist))
+	run(t, exec.Command("/usr/libexec/PlistBuddy",
+		"-c", "Add :0:BundleIsRelocatable bool true",
+		"-c", "Set :0:BundleIsVersionChecked false",
+		"-c", "Set :0:BundleOverwriteAction update",
+		"-c", "Set :0:BundleHasStrictIdentifier false", componentPlist))
+	apple := filepath.Join(work, "apple.pkg")
+	run(t, exec.Command("/usr/bin/pkgbuild", "--compression", "legacy", "--root", root, "--component-plist", componentPlist,
+		"--identifier", identifier, "--version", version, "--install-location", "/Applications", apple))
+	cratePkg := filepath.Join(work, "crate.pkg")
+	run(t, exec.Command(cli, "build", "--inputdir", root, "--output", cratePkg, "--id", identifier, "--version", version,
+		"--location", "/Applications", "--relocatable", "--version-checked=false", "--bundle-overwrite", "update",
+		"--strict-identifier=false"))
+	packageInfo := func(path string) pkg.PackageInfo {
+		var info pkg.PackageInfo
+		check(t, xml.Unmarshal(read(t, filepath.Join(extractXAR(t, path), "PackageInfo")), &info))
+		info = normalize(info)
+		info.Payload = pkg.PayloadInfo{}
+		return info
+	}
+	if got, want := packageInfo(cratePkg), packageInfo(apple); !reflect.DeepEqual(got, want) {
+		t.Errorf("PackageInfo:\ngot      %+v\npkgbuild %+v", got, want)
+	}
+
+	restart := filepath.Join(work, "restart.pkg")
+	run(t, exec.Command(cli, "build", "--inputdir", root, "--output", restart, "--id", identifier,
+		"--postinstall-action", "restart", "--auth", "none"))
+	checkInstaller(t, restart)
+	if got := run(t, exec.Command("/usr/sbin/installer", "-query", "RestartAction", "-pkg", restart)); got != "RequireRestart" {
+		t.Errorf("RestartAction %q", got)
+	}
+	verbose := run(t, exec.Command("/usr/sbin/installer", "-pkginfo", "-verbose", "-pkg", restart))
+	if !strings.Contains(verbose, "Will Restart      : YES") || !strings.Contains(verbose, "Must Authenticate : NO") {
+		t.Errorf("installer -pkginfo -verbose:\n%s", verbose)
+	}
 }
 
 // TestLargeFileCompatibility stages several GiB, so keep it out of normal runs.

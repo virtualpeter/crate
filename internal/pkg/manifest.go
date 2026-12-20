@@ -16,6 +16,7 @@ import (
 
 	"github.com/virtualpeter/c1p0"
 	"github.com/virtualpeter/gobom"
+	"github.com/virtualpeter/pbzx"
 )
 
 // node is one payload entry. Only metadata is held in memory; file contents
@@ -260,6 +261,18 @@ func (m *manifest) installKBytes() int64 {
 	return blocks / 2
 }
 
+// contentBytes is the total size of the regular files' data, counting each
+// hard-linked file once. Sidecars are not included.
+func (m *manifest) contentBytes() int64 {
+	var total int64
+	for i, n := range m.nodes {
+		if !n.sidecar && n.unix&0o170000 == 0o100000 && m.first(i) == i {
+			total += n.size
+		}
+	}
+	return total
+}
+
 // first returns the node holding a regular file's checksum: the first name
 // of its hard-link group, or the node itself.
 func (m *manifest) first(i int) int {
@@ -273,6 +286,11 @@ func (m *manifest) first(i int) int {
 // checksums, it also records each regular file's POSIX cksum for the BOM
 // from the same read.
 func (m *manifest) writePayload(out io.Writer, checksums bool) error {
+	return m.writePayloadAs(out, checksums, false)
+}
+
+// writePayloadAs is writePayload with pbzx instead of gzip when usePbzx is set.
+func (m *manifest) writePayloadAs(out io.Writer, checksums, usePbzx bool) error {
 	entries := make([]c1p0.Entry, len(m.nodes))
 	for i, n := range m.nodes {
 		entries[i] = c1p0.Entry{Name: n.name, Mode: n.unix, MTime: n.mtime.Unix(), Target: n.target}
@@ -287,15 +305,21 @@ func (m *manifest) writePayload(out io.Writer, checksums bool) error {
 			entries[i].Size, entries[i].Inode = n.size, uint64(n.group)
 		}
 	}
-	gz, err := newParallelGzip(out, gzip.DefaultCompression)
+	var z io.WriteCloser
+	var err error
+	if usePbzx {
+		z, err = pbzx.NewWriter(out)
+	} else {
+		z, err = newParallelGzip(out, gzip.DefaultCompression)
+	}
 	if err != nil {
 		return err
 	}
-	_, err = c1p0.WritePackageArchive(gz, entries, func(i int) (io.ReadCloser, error) {
+	_, err = c1p0.WritePackageArchive(z, entries, func(i int) (io.ReadCloser, error) {
 		owner := m.first(i)
 		return m.open(i, owner, checksums && !m.summed[owner])
 	})
-	return errors.Join(err, gz.Close())
+	return errors.Join(err, z.Close())
 }
 
 type sourceFile struct {

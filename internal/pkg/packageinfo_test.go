@@ -48,3 +48,41 @@ func TestWritePackageInfo(t *testing.T) {
 		t.Errorf("unexpected defaults: %+v", got)
 	}
 }
+
+func TestRules(t *testing.T) {
+	bundles := []Bundle{
+		{Path: "./A.app", BundleInfo: BundleInfo{Identifier: "org.example.a"}},
+		{Path: "./A.app/Contents/PlugIns/P.bundle", BundleInfo: BundleInfo{Identifier: "org.example.p"}, Nested: true},
+		{Path: "./B.framework", BundleInfo: BundleInfo{Identifier: "org.example.b"}},
+	}
+	ids := func(l BundleList) (s []string) {
+		for _, b := range l.Bundles {
+			s = append(s, b.ID)
+		}
+		return s
+	}
+	info := newPackageInfo("x", "1", "/Applications", PayloadInfo{}, bundles, nil, Rules{
+		PostInstallAction: "restart", Auth: "none", KeepPermissions: true, Relocatable: true,
+		NoVersionCheck: true, BundleOverwrite: "update", NoStrictIdentifier: true,
+	})
+	if info.PostInstallAction != "restart" || info.Auth != "none" || info.Overwrite != "false" {
+		t.Errorf("attributes: %+v", info)
+	}
+	top := []string{"org.example.a", "org.example.b"}
+	if ids(info.BundleVersion) != nil || ids(info.UpgradeBundle) != nil || ids(info.StrictIdentifier) != nil ||
+		!reflect.DeepEqual(ids(info.UpdateBundle), top) || !reflect.DeepEqual(ids(info.Relocate), top) {
+		t.Errorf("bundle rules: %+v", info)
+	}
+	info = newPackageInfo("x", "1", "/Applications", PayloadInfo{}, bundles, nil, Rules{BundleOverwrite: "none"})
+	if ids(info.UpgradeBundle) != nil || ids(info.UpdateBundle) != nil || !reflect.DeepEqual(ids(info.BundleVersion), top) {
+		t.Errorf("overwrite none: %+v", info)
+	}
+	if err := (Rules{}).Validate(); err != nil {
+		t.Error(err)
+	}
+	for _, r := range []Rules{{PostInstallAction: "reboot"}, {Auth: "admin"}, {BundleOverwrite: "atomic-update"}} {
+		if r.Validate() == nil {
+			t.Errorf("%+v accepted", r)
+		}
+	}
+}

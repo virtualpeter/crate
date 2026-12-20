@@ -8,7 +8,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 )
 
 func readXARMember(t *testing.T, pkgPath, name string) []byte {
@@ -94,5 +96,139 @@ func TestAppFlags(t *testing.T) {
 		if !bytes.Contains(data, []byte(tc.want)) || !bytes.Contains(data, []byte(`install-location="/Applications"`)) {
 			t.Errorf("%s: PackageInfo lacks %s:\n%s", name, tc.want, data)
 		}
+	}
+}
+
+func TestCompressionFlags(t *testing.T) {
+	t.Setenv("CRATE_XAR_BACKEND", "xardoz")
+	t.Setenv("CRATE_BOM_BACKEND", "gobom")
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "f"), []byte("data"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	build := func(args ...string) (string, error) {
+		out := filepath.Join(t.TempDir(), "x.pkg")
+		return out, BuildCommand(append([]string{"--inputdir", dir, "--id", "com.example.x", "--output", out}, args...))
+	}
+	for _, tc := range []struct {
+		args  []string
+		pbzx  bool
+		minOS string
+	}{
+		{nil, false, ""},
+		{[]string{"--compression", "gzip"}, false, ""},
+		{[]string{"--compression", "pbzx"}, true, `minimumSystemVersion="12.0"`},
+		{[]string{"--compression", "latest", "--min-os-version", "26.0"}, true, `minimumSystemVersion="26.0"`},
+	} {
+		out, err := build(tc.args...)
+		if err != nil {
+			t.Fatalf("%v: %v", tc.args, err)
+		}
+		if got := bytes.HasPrefix(readXARMember(t, out, "Payload"), []byte("pbzx")); got != tc.pbzx {
+			t.Errorf("%v: pbzx payload is %v", tc.args, got)
+		}
+		if !bytes.Contains(readXARMember(t, out, "PackageInfo"), []byte(tc.minOS)) {
+			t.Errorf("%v: PackageInfo lacks %s", tc.args, tc.minOS)
+		}
+	}
+	for _, args := range [][]string{
+		{"--compression", "zstd"},
+		{"--compression", "pbzx", "--min-os-version", "10.9"},
+	} {
+		if _, err := build(args...); err == nil {
+			t.Errorf("%v accepted", args)
+		}
+	}
+}
+
+func TestManifest(t *testing.T) {
+	t.Setenv("CRATE_XAR_BACKEND", "xardoz")
+	t.Setenv("CRATE_BOM_BACKEND", "gobom")
+	dir := t.TempDir()
+	app := filepath.Join(dir, "build", "Sample.app")
+	if err := os.MkdirAll(filepath.Join(app, "Contents"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	plist := `<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>org.example.Sample</string>` +
+		`<key>CFBundleShortVersionString</key><string>2.5</string></dict></plist>`
+	if err := os.WriteFile(filepath.Join(app, "Contents", "Info.plist"), []byte(plist), 0644); err != nil {
+		t.Fatal(err)
+	}
+	manifest := filepath.Join(dir, "crate.json")
+	write := func(s string) {
+		if err := os.WriteFile(manifest, []byte(s), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(`{
+		"$comment": "relative paths are from this file",
+		"app": "build/Sample.app",
+		"output": "dist/Sample.pkg",
+		"id": "org.example.receipt",
+		"version": "3.1",
+		"postinstall-action": "logout",
+		"relocatable": true,
+		"version-checked": false,
+		"bundle-overwrite": "update"
+	}`)
+	if err := os.Mkdir(filepath.Join(dir, "dist"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	// Flags on the command line win over the manifest.
+	if err := BuildCommand([]string{"--config", manifest, "--version", "3.2", "--auth", "none"}); err != nil {
+		t.Fatal(err)
+	}
+	info := string(readXARMember(t, filepath.Join(dir, "dist", "Sample.pkg"), "PackageInfo"))
+	for _, want := range []string{
+		`identifier="org.example.receipt"`, `version="3.2"`, `postinstall-action="logout"`, `auth="none"`,
+		`install-location="/Applications"`, "<bundle-version></bundle-version>",
+		"<update-bundle>\n        <bundle id=\"org.example.Sample\"></bundle>",
+		"<relocate>\n        <bundle id=\"org.example.Sample\"></bundle>",
+	} {
+		if !strings.Contains(info, want) {
+			t.Errorf("PackageInfo lacks %s:\n%s", want, info)
+		}
+	}
+
+	// An input on the command line replaces the manifest's.
+	other := t.TempDir()
+	if err := os.WriteFile(filepath.Join(other, "f"), []byte("x"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(t.TempDir(), "dir.pkg")
+	if err := BuildCommand([]string{"--config", manifest, "--inputdir", other, "--output", out}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(readXARMember(t, out, "PackageInfo")), `install-location="/usr/local"`) {
+		t.Error("command-line --inputdir did not replace the manifest's --app")
+	}
+
+	for name, bad := range map[string]string{
+		"unknown key": `{"identifier": "x"}`,
+		"wrong type":  `{"id": ["x"]}`,
+		"bad bool":    `{"relocatable": "maybe"}`,
+		"bad value":   `{"app": "build/Sample.app", "output": "x.pkg", "postinstall-action": "reboot"}`,
+		"nested":      `{"config": "other.json"}`,
+		"not json":    `id = x`,
+		"two objects": `{} {}`,
+	} {
+		write(bad)
+		if err := BuildCommand([]string{"--config", manifest}); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+func TestStatsFormatting(t *testing.T) {
+	for n, want := range map[int64]string{0: "0 B", 999: "999 B", 1500: "1.5 kB", 832300773: "832.3 MB", 2360000000000: "2.4 TB"} {
+		if got := size(n); got != want {
+			t.Errorf("size(%d) = %q, want %q", n, got, want)
+		}
+	}
+	if got := memory(1 << 30); got != "1.0 GiB" {
+		t.Errorf("memory = %q", got)
+	}
+	if got := duration(127 * time.Second); got != "2m7s" {
+		t.Errorf("duration = %q", got)
 	}
 }

@@ -23,6 +23,16 @@ func BuildCommand(args []string) error {
 		binaryPath      = fs.String("binary-path", "", "Install path for binary (relative to --location). Default: binary filename")
 		scripts         = fs.String("scripts", "", "Directory of install scripts and helper files, like pkgbuild --scripts")
 		noXattrs        = fs.Bool("no-xattrs", false, "Omit AppleDouble extended-attribute sidecars")
+		compression     = fs.String("compression", "legacy", "Payload compression: legacy or gzip (default), pbzx, or latest (pbzx unless --min-os-version is before 10.10)")
+		minOSVersion    = fs.String("min-os-version", "", "Minimum macOS version recorded in PackageInfo (12.0 with pbzx when unset)")
+		postinstall     = fs.String("postinstall-action", "none", "Action after installation: none, logout, restart or shutdown")
+		auth            = fs.String("auth", "root", "Authorization Installer requires: root or none")
+		overwritePerms  = fs.Bool("overwrite-permissions", true, "Replace the permissions of existing files and directories with the payload's")
+		relocatable     = fs.Bool("relocatable", false, "Update top-level bundles where the user has moved them (BundleIsRelocatable)")
+		versionChecked  = fs.Bool("version-checked", true, "Skip a top-level bundle when a newer version is installed (BundleIsVersionChecked)")
+		bundleOverwrite = fs.String("bundle-overwrite", "upgrade", "Existing top-level bundles: upgrade (replace), update (overwrite, keep extra files) or none (BundleOverwriteAction)")
+		strictID        = fs.Bool("strict-identifier", true, "Only replace an app at the install path with the same bundle identifier (BundleHasStrictIdentifier)")
+		configPath      = fs.String("config", "", "JSON build manifest; its keys are these flag names, and flags on the command line take precedence")
 	)
 
 	fs.Usage = func() {
@@ -37,7 +47,9 @@ func BuildCommand(args []string) error {
 		fmt.Fprintf(os.Stderr, "  # Package a directory:\n")
 		fmt.Fprintf(os.Stderr, "  crate build --inputdir ./app --output app.pkg --id com.example.app\n\n")
 		fmt.Fprintf(os.Stderr, "  # Package a single binary:\n")
-		fmt.Fprintf(os.Stderr, "  crate build --binary ./myapp --output myapp.pkg --id com.example.myapp\n")
+		fmt.Fprintf(os.Stderr, "  crate build --binary ./myapp --output myapp.pkg --id com.example.myapp\n\n")
+		fmt.Fprintf(os.Stderr, "  # Build from a JSON manifest, overriding its version:\n")
+		fmt.Fprintf(os.Stderr, "  crate build --config crate.json --version 2.0.1\n")
 	}
 
 	if err := fs.Parse(args); err != nil {
@@ -45,6 +57,11 @@ func BuildCommand(args []string) error {
 	}
 	set := make(map[string]bool)
 	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	if *configPath != "" {
+		if err := applyManifest(fs, *configPath, set); err != nil {
+			return err
+		}
+	}
 
 	inputCount := 0
 	for _, input := range []string{*inputDir, *binary, *app} {
@@ -130,6 +147,22 @@ func BuildCommand(args []string) error {
 	config.Version = *version
 	config.InstallLocation = *installLocation
 	config.NoXattrs = *noXattrs
+	config.Compression = *compression
+	config.MinOSVersion = *minOSVersion
+	var stats pkg.BuildStats
+	config.Stats = &stats
+	config.Rules = pkg.Rules{
+		PostInstallAction:  *postinstall,
+		Auth:               *auth,
+		KeepPermissions:    !*overwritePerms,
+		Relocatable:        *relocatable,
+		NoVersionCheck:     !*versionChecked,
+		BundleOverwrite:    *bundleOverwrite,
+		NoStrictIdentifier: !*strictID,
+	}
+	if err := config.Rules.Validate(); err != nil {
+		return err
+	}
 	if *scripts != "" {
 		scriptsAbs, err := directory(*scripts, "--scripts")
 		if err != nil {
@@ -144,6 +177,7 @@ func BuildCommand(args []string) error {
 	}
 
 	fmt.Printf("Package created successfully: %s\n", outputAbs)
+	printStats(os.Stdout, stats)
 	return nil
 }
 

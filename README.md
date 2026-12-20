@@ -51,11 +51,78 @@ crate build --binary <binary-file> --output <output.pkg> --id <package-id> [opti
 - `--binary`: Single regular file. Set its executable permissions before packaging.
 - `--binary-path`: Install path for binary (relative to `--location`). Default: binary filename
 - `--output` (required): Output path for the `.pkg` file
-- `--id` (required): Package identifier (e.g., `com.example.app`)
+- `--id` (required): Package identifier (e.g., `com.example.app`). This is also the receipt name that `pkgutil --pkgs` lists after installation.
 - `--version`: Package version (default: `1.0.0`)
 - `--location`: Installation location on target system (default: `/usr/local/bin` for binaries, `/usr/local` for directories)
 - `--scripts`: Directory of install scripts. `preinstall` and `postinstall` are recorded in PackageInfo. Every other file in the directory is archived with them so the scripts can use it after Installer unpacks `Scripts`.
 - `--no-xattrs`: Omit AppleDouble `._` sidecars. By default Crate stores extended attributes the way `pkgbuild` does.
+- `--compression`: Payload compression. `legacy` or `gzip` (default) is gzip, which every macOS version reads. `pbzx` and `latest` write the LZMA2-based format that `pkgbuild --compression latest` uses: about 30% smaller than gzip, and several times slower to build. It needs macOS 10.10 or later. `latest` falls back to gzip when `--min-os-version` is older than 10.10; `pbzx` fails instead. `--scripts` stays gzip.
+- `--min-os-version`: Records `minimumSystemVersion` in PackageInfo, as `pkgbuild --min-os-version` does. With `pbzx` it defaults to `12.0`.
+- `--config`: Read settings from a JSON manifest (see below).
+
+Install behaviour, recorded in PackageInfo. The defaults match `pkgbuild`:
+
+- `--postinstall-action`: `none` (default), `logout`, `restart` or `shutdown`. Installer asks for it after installing.
+- `--auth`: `root` (default) or `none`, for packages that install without an administrator password.
+- `--overwrite-permissions`: Replace the permissions of files and directories already on disk with the payload's (default `true`).
+
+Bundle rules for the top-level bundles in the payload, the settings `pkgbuild --component-plist` takes:
+
+- `--relocatable`: Find and update a bundle the user has moved (`BundleIsRelocatable`, default `false`).
+- `--version-checked`: Don't replace a newer installed bundle (`BundleIsVersionChecked`, default `true`). Turn off with `--version-checked=false`.
+- `--bundle-overwrite`: `upgrade` replaces the installed bundle, removing files the new one lacks (default); `update` overwrites it and keeps extra files; `none` sets neither (`BundleOverwriteAction`).
+- `--strict-identifier`: Only replace an app at the install path that has the same bundle identifier (`BundleHasStrictIdentifier`, default `true`).
+
+Component packages have no icon or Installer branding: Finder and Installer
+show the generic package icon. Those belong to product archives
+(`productbuild`), which Crate does not build.
+
+### Build statistics
+
+After a successful build Crate prints the package and payload sizes, the
+compression ratio against the files' data, the entry count, the elapsed time,
+CPU time and the process's peak memory:
+
+```
+Build statistics:
+  Package      259.8 MB
+  Payload      259.1 MB (gzip, 37.0% of 699.5 MB of file data)
+  Entries      6337
+  Time         3.2s
+  CPU time     8.3s (2.6 cores on average)
+  Peak memory  58.2 MiB
+```
+
+Sizes use decimal units (kB, MB) and memory uses binary ones (MiB, GiB).
+Peak memory and CPU time come from `getrusage`; where that is unavailable
+the memory line shows the Go runtime's total instead.
+
+### JSON manifest
+
+`--config` reads every setting from one file. Keys are the option names
+without `--`; values are strings, booleans or numbers. Relative `inputdir`,
+`app`, `binary`, `scripts` and `output` paths are resolved from the manifest's
+directory. Options on the command line take precedence, and an input given
+on the command line replaces the manifest's. Keys beginning with `$` are
+ignored, so `$comment` can hold notes.
+
+```json
+{
+  "$comment": "crate build --config crate.json",
+  "app": "build/MyApp.app",
+  "output": "dist/MyApp.pkg",
+  "id": "com.example.myapp",
+  "scripts": "packaging/scripts",
+  "compression": "pbzx",
+  "min-os-version": "14.0",
+  "postinstall-action": "restart",
+  "version-checked": false
+}
+```
+
+```bash
+crate build --config crate.json --version 2.0.1
+```
 
 Choose exactly one of `--inputdir`, `--app` or `--binary`. Directory trees
 preserve symlink targets (including dangling links), regular-file hard links
@@ -150,7 +217,7 @@ crate build --help
 
 crate builds macOS `.pkg` files by creating the standard package structure:
 
-1. **Payload**: gzip-compressed portable ASCII (`odc`) CPIO with root:wheel ownership. Extended attributes travel as `._` AppleDouble sidecars.
+1. **Payload**: portable ASCII (`odc`) CPIO with root:wheel ownership, compressed with gzip or, with `--compression pbzx`, pbzx. Extended attributes travel as `._` AppleDouble sidecars.
 2. **Bom**: file paths, modes, ownership, sizes and POSIX `cksum` checksums, including sidecar records.
 3. **PackageInfo**: package identity, install location, bundle rules, entry count and estimated installed size, as `pkgbuild` writes them. `--scripts` adds `preinstall` and `postinstall` entries.
 4. **Scripts**: optional gzip odc CPIO of the `--scripts` directory, stored uncompressed in the XAR like `Payload`.
@@ -170,10 +237,10 @@ byte layouts, a worked example and how to diagnose Installer read errors.
 
 ## Dependencies
 
-Crate uses three local Go modules: [c1p0](c1p0/README.md) for CPIO payloads,
-[gobom](gobom/README.md) for bills of materials and [xardoz](xardoz/README.md)
-for XAR containers.
-Keep all three directories beside the root `go.mod`. These Go writers are
+Crate uses four local Go modules: [c1p0](c1p0/README.md) for CPIO payloads,
+[gobom](gobom/README.md) for bills of materials, [pbzx](pbzx/README.md) for
+pbzx payload compression and [xardoz](xardoz/README.md) for XAR containers.
+Keep all four directories beside the root `go.mod`. These Go writers are
 the default on every platform, so a Mac build uses the same code as Linux.
 To use Apple's `xar` and `mkbom` instead, select them explicitly:
 
@@ -205,10 +272,14 @@ crate/
 │   │   ├── infoplist.go      # XML and binary Info.plist reader
 │   │   └── BACKENDS.md       # Backend selection documentation
 │   └── cmd/
-│       └── build.go          # Build command handler
+│       ├── build.go          # Build command handler
+│       ├── stats.go          # End-of-build statistics
+│       └── manifest.go       # JSON build manifest (--config)
 ├── c1p0/                      # Installer-only odc CPIO writer
 ├── gobom/                     # Go BOM reader and writer
+├── pbzx/                      # pbzx container and pure-Go LZMA2 encoder
 ├── compat_darwin_test.go      # Apple vs Crate integration tests
+├── supply_chain_test.go       # Import allowlists and source hygiene policy
 ├── xardoz/                    # Installer-only XAR writer
 ├── go.mod
 └── README.md
@@ -234,6 +305,16 @@ make test-compat        # on macOS: Apple reference + four backend combinations
 make test-compat-linux  # also generate packages in an offline Linux container
 ```
 
+`go test .` at the root runs the supply-chain policy in
+`supply_chain_test.go`. It holds the library modules (c1p0, gobom, pbzx,
+xardoz) to a fixed standard-library import allowlist with no dependencies,
+cgo, `unsafe`, assembly, `init` functions or `go:generate`/`go:embed`/`go:linkname`
+directives. It limits the main module to the standard library and those four
+modules, with `unsafe` only in the xattr and symlink syscall files. It also
+requires every file in the repository to be UTF-8 text with no binary
+fixtures and no hidden bidirectional or zero-width characters. A new import
+or exception is a reviewed edit to that file.
+
 The Linux comparison requires a running Podman machine with the checkout
 shared. Cache the image first with `podman pull docker.io/library/golang:1.27`.
 The target builds with `CGO_ENABLED=0` and
@@ -252,7 +333,7 @@ go run . build --inputdir ./testdata --output test.pkg --id com.example.test
 - **Signing**: Packages are unsigned. Distribution signing (`productsign`) and notarization are separate steps.
 - **Install Scripts**: `--scripts` archives the directory and records `preinstall` and `postinstall`. Bundle-specific component-plist scripts are not supported.
 - **Distribution Packages**: Crate builds single-component packages only.
-- **Options**: No `--filter`, `--ownership`, `--component-plist`, `--nopayload` or newer compression formats.
+- **Options**: No `--filter`, `--ownership` or `--nopayload`. Bundle rules are flags rather than a `--component-plist`, and apply to every top-level bundle; per-bundle scripts and `BundlePreviousNames` are not supported. Compression is gzip or pbzx; Crate has no other formats such as LZFSE.
 - **Metadata**: Ownership is always `root:wheel`. ACLs are not packaged. Extended attributes and resource forks are stored as AppleDouble sidecars unless `--no-xattrs` is set. Linux builds can read `user.*` attributes only.
 - **Installation**: The tests read and extract packages without installing them. Check first installs and upgrades on a disposable Mac or VM.
 

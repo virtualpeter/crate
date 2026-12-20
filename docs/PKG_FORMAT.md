@@ -2,7 +2,8 @@
 
 This is the format Crate writes for an **unsigned, flat component package**
 containing files. It describes the configuration verified against Apple's
-`pkgbuild --compression legacy`, not every format that Installer supports.
+`pkgbuild --compression legacy` and `--compression latest`, not every format
+that Installer supports. The gzip payload is the default; [pbzx](#payload-pbzx-with---compression-latest) is optional.
 
 **A readable XAR is not enough.** Apple's `xar` could unpack an old Crate
 package and `installer -pkginfo` could display its title. Yet the command
@@ -13,6 +14,7 @@ contents and the bill of materials (BOM) as well as the Installer metadata.
 - [Build and check a known example](#build-and-check-a-known-example)
 - [XAR header, TOC and heap](#xar-header-toc-and-heap)
 - [Payload: one gzip stream containing odc CPIO](#payload-one-gzip-stream-containing-odc-cpio)
+- [Payload: pbzx, with `--compression latest`](#payload-pbzx-with---compression-latest)
 - [Bom: paths, ownership and checksums](#bom-paths-ownership-and-checksums)
 - [PackageInfo: identity and payload accounting](#packageinfo-identity-and-payload-accounting)
 - [Isolate a failure](#isolate-a-failure)
@@ -213,6 +215,57 @@ ASCII, also called `odc`). Generic `cpio` and `tar` can also read `070701`
 and XAR stored `Payload` uncompressed. That command is a test control only.
 The standalone CLI, `Writer`, `NewWriter` and `CreateArchive` have been
 removed. Use [c1p0.CreatePackageArchive](../c1p0/README.md) for Installer.
+
+## Payload: pbzx, with `--compression latest`
+
+`crate build --compression pbzx` (or `latest`) and
+`pkgbuild --compression latest --min-os-version 10.10` or later replace the
+gzip stream with a **pbzx** container around the same odc CPIO. XAR still
+stores `Payload` unencoded (`application/octet-stream`), so the heap bytes
+start with `pbzx` instead of `1f 8b`. PackageInfo differs from a gzip
+package only by `minimumSystemVersion`, which Crate sets to `--min-os-version`
+(default `12.0` for pbzx). `Scripts` stays gzip.
+
+```
+0   4   "pbzx"
+4   8   chunk size, big-endian (16 MiB = 0x1000000)
+then, for each chunk:
+    8   uncompressed size
+    8   stored size
+    n   stored bytes
+```
+
+All integers are big-endian. A chunk holds 16 MiB of CPIO, except the last.
+If the stored size equals the uncompressed size the bytes are raw, which is
+how both pkgbuild and Crate store a chunk that would not shrink, such as a
+final chunk of a few bytes. Otherwise the bytes are a complete **.xz file**:
+
+- Stream header `FD 37 7A 58 5A 00`, flags `00 00` (check `None`), CRC-32.
+- One block, whose header is `02 00 21 01 16 00 00 00` plus CRC-32: LZMA2
+  filter, 8 MiB dictionary, no stored sizes.
+- LZMA2 chunks with `lc=3 lp=0 pb=2`, the first resetting the dictionary
+  and setting the properties, then the end byte `00` and padding to 4 bytes.
+- An index of one record, and the footer ending `YZ`.
+
+Chunks are independent, so each one is compressed on its own CPU and the
+result is the same whatever the number of CPUs.
+
+Crate writes this with its own encoder, [pbzx](../pbzx/README.md), which
+has no dependencies and no cgo, so Linux builds and static binaries work.
+It uses a binary-tree match finder and optimal parsing at about the effort of
+`xz -6`. On 32 MiB of Chrome's framework binary it produced 41.2% against
+`xz -6`'s 40.3%.
+
+Measured on Chrome (2.3 GB, 10 cores, `--app`, macOS 26):
+
+| Writer | Payload | Time | Peak memory |
+| --- | --- | --- | --- |
+| `crate --compression legacy` | 1177 MB | 7.4 s | 54 MiB |
+| `pkgbuild --compression latest` | 835 MB | 108 s | 1.25 GB |
+| `crate --compression pbzx` | 832 MB | 127 s | 1.0 GB |
+
+pbzx costs about 17 times the build time of gzip for 29% less data. Apple's
+`pkgutil --payload-files` decoded the whole Chrome payload in about 3 s.
 
 Each `odc` record has a **76-byte ASCII header**. Numeric fields are
 zero-padded octal, not the hexadecimal fields of `newc`:
@@ -502,6 +555,10 @@ Apple may add `._` sidecars for extended attributes. Check them against
 Apple's own listing, not Linux's. A sidecar can share a hard-linked file's
 CPIO identity, so generic `tar` can pair the file with the sidecar instead
 of its other name. Prefer `pkgutil --expand-full` for that comparison.
+The pbzx test builds a 21 MiB payload that spans two chunks, with compressible
+and incompressible files, and compares it with `pkgbuild --compression latest
+--min-os-version 26.0`: payload listing, `lsbom`, PackageInfo, the chunk table,
+`pkgutil --expand-full` contents and the Installer queries.
 Timestamps, physical archive order and compression ratios can differ;
 internal BOM key ordering still matters.
 

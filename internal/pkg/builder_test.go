@@ -489,3 +489,35 @@ func TestBuildScriptsAndXattrs(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildStats(t *testing.T) {
+	t.Setenv("CRATE_XAR_BACKEND", "xardoz")
+	t.Setenv("CRATE_BOM_BACKEND", "gobom")
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "a"), bytes.Repeat([]byte("x"), 10000), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(filepath.Join(root, "a"), filepath.Join(root, "b")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "c"), []byte("hello"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	for _, compression := range []string{"", "pbzx"} {
+		var stats BuildStats
+		out := filepath.Join(t.TempDir(), "s.pkg")
+		if err := Build(BuildConfig{InputDir: root, OutputPath: out, NoXattrs: true, Identifier: "x.y", Version: "1",
+			InstallLocation: "/usr/local", Compression: compression, Stats: &stats}); err != nil {
+			t.Fatal(err)
+		}
+		fi, err := os.Stat(out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantComp := map[string]string{"": "gzip", "pbzx": "pbzx"}[compression]
+		if stats.Entries != 4 || stats.ContentBytes != 10005 || stats.OutputBytes != fi.Size() ||
+			stats.Compression != wantComp || stats.Elapsed <= 0 || stats.PayloadBytes <= 0 || stats.PayloadBytes >= stats.OutputBytes {
+			t.Errorf("%q: %+v (package is %d bytes)", compression, stats, fi.Size())
+		}
+	}
+}

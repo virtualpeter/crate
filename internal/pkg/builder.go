@@ -26,6 +26,60 @@ type BuildConfig struct {
 	Identifier      string
 	Version         string
 	InstallLocation string
+	// Compression selects the payload format: "legacy" or "gzip" (the
+	// default) for gzip, "pbzx" for pbzx, or "latest" for pbzx unless
+	// MinOSVersion is older than macOS 10.10, as pkgbuild does.
+	Compression  string
+	MinOSVersion string // Recorded as PackageInfo's minimumSystemVersion
+	Rules        Rules  // Install behaviour recorded in PackageInfo
+	// Stats, if set, is filled in by a successful Build.
+	Stats *BuildStats
+}
+
+// BuildStats describes a finished build.
+type BuildStats struct {
+	Entries      int    // Payload entries, as PackageInfo counts them
+	ContentBytes int64  // Size of the files' data before compression
+	PayloadBytes int64  // Compressed Payload member
+	OutputBytes  int64  // The .pkg file
+	Compression  string // "gzip" or "pbzx"
+	Elapsed      time.Duration
+}
+
+// defaultPbzxMinOS is recorded for a pbzx payload when no minimum macOS
+// version is given.
+const defaultPbzxMinOS = "12.0"
+
+// resolveCompression reports whether the payload is pbzx, and the minimum
+// system version PackageInfo records.
+func resolveCompression(config BuildConfig) (pbzx bool, minOS string, err error) {
+	old := false // the minimum version is before macOS 10.10
+	if v := config.MinOSVersion; v != "" {
+		var major, minor int
+		if _, err := fmt.Sscanf(v, "%d.%d", &major, &minor); err != nil {
+			if _, err := fmt.Sscanf(v, "%d", &major); err != nil {
+				return false, "", fmt.Errorf("invalid minimum macOS version %q", v)
+			}
+		}
+		old = major < 10 || major == 10 && minor < 10
+	}
+	switch config.Compression {
+	case "", "legacy", "gzip":
+	case "pbzx":
+		if old {
+			return false, "", fmt.Errorf("compression pbzx needs macOS 10.10 or later, not %s", config.MinOSVersion)
+		}
+		pbzx = true
+	case "latest":
+		pbzx = !old
+	default:
+		return false, "", fmt.Errorf("unknown compression %q (valid options: legacy, gzip, pbzx, latest)", config.Compression)
+	}
+	minOS = config.MinOSVersion
+	if pbzx && minOS == "" {
+		minOS = defaultPbzxMinOS
+	}
+	return pbzx, minOS, nil
 }
 
 // Build creates a macOS .pkg file from a directory, bundle or binary file.
@@ -37,6 +91,22 @@ type BuildConfig struct {
 // package. Sources must not change during the build; a file whose identity,
 // size or modification time changes is rejected.
 func Build(config BuildConfig) error {
+	start := time.Now()
+	var stats BuildStats
+	if err := build(config, &stats); err != nil {
+		return err
+	}
+	stats.Elapsed = time.Since(start)
+	if fi, err := os.Stat(config.OutputPath); err == nil {
+		stats.OutputBytes = fi.Size()
+	}
+	if config.Stats != nil {
+		*config.Stats = stats
+	}
+	return nil
+}
+
+func build(config BuildConfig, stats *BuildStats) error {
 	inputs := 0
 	for _, input := range []string{config.InputDir, config.App, config.BinaryFile} {
 		if input != "" {
@@ -46,9 +116,15 @@ func Build(config BuildConfig) error {
 	if inputs != 1 {
 		return fmt.Errorf("specify exactly one of InputDir, App or BinaryFile")
 	}
+	pbzx, minOS, err := resolveCompression(config)
+	if err != nil {
+		return err
+	}
+	if err := config.Rules.Validate(); err != nil {
+		return err
+	}
 
 	var m *manifest
-	var err error
 	switch {
 	case config.BinaryFile != "":
 		m, err = scanBinary(config.BinaryFile, config.BinaryPath)
@@ -113,7 +189,8 @@ func Build(config BuildConfig) error {
 
 	infoPath := filepath.Join(tmpDir, "PackageInfo")
 	info := newPackageInfo(config.Identifier, config.Version, config.InstallLocation,
-		PayloadInfo{NumberOfFiles: m.numberOfFiles(), InstallKBytes: m.installKBytes()}, bundles, scripts)
+		PayloadInfo{NumberOfFiles: m.numberOfFiles(), InstallKBytes: m.installKBytes()}, bundles, scripts, config.Rules)
+	info.MinimumSystem = minOS
 	if err := WritePackageInfo(infoPath, info); err != nil {
 		return fmt.Errorf("failed to create PackageInfo: %w", err)
 	}
@@ -133,8 +210,14 @@ func Build(config BuildConfig) error {
 		}
 		removeStaging(pkgRoot)
 	}
+	stats.Entries, stats.ContentBytes, stats.Compression = info.Payload.NumberOfFiles, m.contentBytes(), "gzip"
+	if pbzx {
+		stats.Compression = "pbzx"
+	}
 	payload := func(w io.Writer) error {
-		if err := m.writePayload(w, mkbom == ""); err != nil {
+		counter := &countWriter{w: w}
+		defer func() { stats.PayloadBytes = counter.n }()
+		if err := m.writePayloadAs(counter, mkbom == "", pbzx); err != nil {
 			return fmt.Errorf("failed to create payload: %w", err)
 		}
 		if mkbom == "" {
@@ -167,6 +250,17 @@ func Build(config BuildConfig) error {
 		return fmt.Errorf("failed to create XAR archive: %w", err)
 	}
 	return nil
+}
+
+type countWriter struct {
+	w io.Writer
+	n int64
+}
+
+func (c *countWriter) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	c.n += int64(n)
+	return n, err
 }
 
 func writePayloadFile(path string, payload func(io.Writer) error) error {

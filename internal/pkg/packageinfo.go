@@ -2,7 +2,12 @@ package pkg
 
 import (
 	"encoding/xml"
+	"errors"
+	"fmt"
 	"os"
+	"slices"
+	"strconv"
+	"strings"
 )
 
 // PackageInfo is the component package metadata read by Installer.
@@ -16,6 +21,7 @@ type PackageInfo struct {
 	FormatVersion      string      `xml:"format-version,attr"`
 	InstallLocation    string      `xml:"install-location,attr"`
 	Auth               string      `xml:"auth,attr"`
+	MinimumSystem      string      `xml:"minimumSystemVersion,attr,omitempty"`
 	Payload            PayloadInfo `xml:"payload"`
 	Bundles            []BundleRef `xml:"bundle"`
 	BundleVersion      BundleList  `xml:"bundle-version"`
@@ -65,23 +71,59 @@ type BundleID struct {
 	ID string `xml:"id,attr"`
 }
 
+// Rules are the install behaviours pkgbuild takes from --component-plist,
+// plus the PackageInfo attributes it always writes. The zero value is
+// pkgbuild's default. Bundle rules apply to top-level bundles.
+type Rules struct {
+	PostInstallAction  string // "none" (default), "logout", "restart" or "shutdown"
+	Auth               string // "root" (default) or "none"
+	KeepPermissions    bool   // Leave existing permissions alone: overwrite-permissions="false"
+	Relocatable        bool   // Find and update bundles the user has moved: BundleIsRelocatable
+	NoVersionCheck     bool   // Install over a newer bundle: BundleIsVersionChecked false
+	BundleOverwrite    string // "upgrade" (default), "update" or "none": BundleOverwriteAction
+	NoStrictIdentifier bool   // Allow a different bundle at the path: BundleHasStrictIdentifier false
+}
+
+func oneOf(name, value string, valid ...string) error {
+	if value == "" || slices.Contains(valid, value) {
+		return nil
+	}
+	return fmt.Errorf("invalid %s %q (valid options: %s)", name, value, strings.Join(valid, ", "))
+}
+
+// Validate reports an unknown option value.
+func (r Rules) Validate() error {
+	return errors.Join(
+		oneOf("postinstall action", r.PostInstallAction, "none", "logout", "restart", "shutdown"),
+		oneOf("auth", r.Auth, "root", "none"),
+		oneOf("bundle overwrite action", r.BundleOverwrite, "upgrade", "update", "none"),
+	)
+}
+
+func or(value, def string) string {
+	if value == "" {
+		return def
+	}
+	return value
+}
+
 // NewPackageInfo returns pkgbuild's defaults: payload permissions replace
 // existing ones, nothing is relocated, top-level bundles are version-checked
 // and upgraded, and app bundles must keep their identifier.
 func NewPackageInfo(identifier, version, installLocation string, payload PayloadInfo, bundles []Bundle) PackageInfo {
-	return newPackageInfo(identifier, version, installLocation, payload, bundles, nil)
+	return newPackageInfo(identifier, version, installLocation, payload, bundles, nil, Rules{})
 }
 
-func newPackageInfo(identifier, version, installLocation string, payload PayloadInfo, bundles []Bundle, scripts *Scripts) PackageInfo {
+func newPackageInfo(identifier, version, installLocation string, payload PayloadInfo, bundles []Bundle, scripts *Scripts, rules Rules) PackageInfo {
 	info := PackageInfo{
-		Overwrite:         "true",
+		Overwrite:         strconv.FormatBool(!rules.KeepPermissions),
 		Relocatable:       "false",
 		Identifier:        identifier,
-		PostInstallAction: "none",
+		PostInstallAction: or(rules.PostInstallAction, "none"),
 		Version:           version,
 		FormatVersion:     "2",
 		InstallLocation:   installLocation,
-		Auth:              "root",
+		Auth:              or(rules.Auth, "root"),
 		Payload:           payload,
 		Scripts:           scripts,
 	}
@@ -89,10 +131,20 @@ func newPackageInfo(identifier, version, installLocation string, payload Payload
 		info.Bundles = append(info.Bundles, BundleRef{b.Path, b.Identifier, b.ShortVersion, b.Version})
 		id := BundleID{b.Identifier}
 		if !b.Nested {
-			info.BundleVersion.Bundles = append(info.BundleVersion.Bundles, id)
-			info.UpgradeBundle.Bundles = append(info.UpgradeBundle.Bundles, id)
+			if !rules.NoVersionCheck {
+				info.BundleVersion.Bundles = append(info.BundleVersion.Bundles, id)
+			}
+			switch or(rules.BundleOverwrite, "upgrade") {
+			case "upgrade":
+				info.UpgradeBundle.Bundles = append(info.UpgradeBundle.Bundles, id)
+			case "update":
+				info.UpdateBundle.Bundles = append(info.UpdateBundle.Bundles, id)
+			}
+			if rules.Relocatable {
+				info.Relocate.Bundles = append(info.Relocate.Bundles, id)
+			}
 		}
-		if b.isApp() {
+		if b.isApp() && !rules.NoStrictIdentifier {
 			info.StrictIdentifier.Bundles = append(info.StrictIdentifier.Bundles, id)
 		}
 	}

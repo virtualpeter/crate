@@ -2,8 +2,12 @@ Crate
 Copyright (c) 2025-2026 Peter Viertel
 Licensed under the MIT License; see LICENSE.
 
-The c1p0, gobom and xardoz modules are also MIT-licensed; see the LICENSE
-file in each directory.
+The c1p0, gobom, pbzx and xardoz modules are also MIT-licensed; see the
+LICENSE file in each directory.
+
+The pbzx module's LZMA2 encoder follows the algorithms of the LZMA SDK
+(Igor Pavlov, public domain) and XZ Utils liblzma (Lasse Collin and others,
+BSD Zero Clause License). It contains no code copied from either project.
 
 Binary distributions
 
