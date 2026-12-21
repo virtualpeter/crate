@@ -162,14 +162,15 @@ func TestManifest(t *testing.T) {
 	}
 	write(`{
 		"$comment": "relative paths are from this file",
-		"app": "build/Sample.app",
-		"output": "dist/Sample.pkg",
-		"id": "org.example.receipt",
-		"version": "3.1",
-		"postinstall-action": "logout",
-		"relocatable": true,
-		"version-checked": false,
-		"bundle-overwrite": "update"
+		"org.example.receipt": {
+			"app": "build/Sample.app",
+			"output": "dist/Sample.pkg",
+			"version": "3.1",
+			"postinstall-action": "logout",
+			"relocatable": true,
+			"version-checked": false,
+			"bundle-overwrite": "update"
+		}
 	}`)
 	if err := os.Mkdir(filepath.Join(dir, "dist"), 0755); err != nil {
 		t.Fatal(err)
@@ -190,32 +191,134 @@ func TestManifest(t *testing.T) {
 		}
 	}
 
-	// An input on the command line replaces the manifest's.
-	other := t.TempDir()
-	if err := os.WriteFile(filepath.Join(other, "f"), []byte("x"), 0644); err != nil {
+	// A CLI source key replaces only that key; other manifest sources stay.
+	otherApp := filepath.Join(dir, "build", "Other.app")
+	if err := os.MkdirAll(filepath.Join(otherApp, "Contents"), 0755); err != nil {
 		t.Fatal(err)
 	}
-	out := filepath.Join(t.TempDir(), "dir.pkg")
-	if err := BuildCommand([]string{"--config", manifest, "--inputdir", other, "--output", out}); err != nil {
+	if err := os.WriteFile(filepath.Join(otherApp, "Contents", "Info.plist"), []byte(strings.Replace(plist, "org.example.Sample", "org.example.Other", 1)), 0644); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(readXARMember(t, out, "PackageInfo")), `install-location="/usr/local"`) {
-		t.Error("command-line --inputdir did not replace the manifest's --app")
+	out := filepath.Join(t.TempDir(), "other.pkg")
+	if err := BuildCommand([]string{"--config", manifest, "--app", otherApp, "--output", out}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(readXARMember(t, out, "PackageInfo")), `identifier="org.example.receipt"`) {
+		t.Error("command-line --app dropped the manifest package id")
+	}
+
+	helper := filepath.Join(dir, "helper")
+	if err := os.WriteFile(helper, []byte("helper"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	write(`{
+		"org.example.receipt": {
+			"app": "build/Sample.app",
+			"output": "dist/Sample.pkg",
+			"version": "3.1"
+		},
+		"org.example.helper": {
+			"binary": "helper",
+			"version": "1.2.3"
+		}
+	}`)
+	if err := BuildCommand([]string{"--config", manifest}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "dist", "Sample.pkg")); err != nil {
+		t.Fatal(err)
+	}
+	helperPkg := filepath.Join(dir, "org.example.helper-1.2.3.pkg")
+	if !strings.Contains(string(readXARMember(t, helperPkg, "PackageInfo")), `identifier="org.example.helper"`) {
+		t.Fatal("multi-package config did not write the helper package")
+	}
+	if err := BuildCommand([]string{"--config", manifest, "--id", "org.example.helper", "--version", "9.9"}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(readXARMember(t, filepath.Join(dir, "org.example.helper-9.9.pkg"), "PackageInfo")), `version="9.9"`) {
+		t.Fatal("--config --id did not build only the selected package with the CLI version")
+	}
+	if err := BuildCommand([]string{"--config", manifest, "--output", "nope.pkg"}); err == nil {
+		t.Fatal("multi-package config accepted --output without --id")
 	}
 
 	for name, bad := range map[string]string{
-		"unknown key": `{"identifier": "x"}`,
-		"wrong type":  `{"id": ["x"]}`,
-		"bad bool":    `{"relocatable": "maybe"}`,
-		"bad value":   `{"app": "build/Sample.app", "output": "x.pkg", "postinstall-action": "reboot"}`,
-		"nested":      `{"config": "other.json"}`,
+		"flat":        `{"app": "build/Sample.app", "id": "org.example.receipt"}`,
+		"unknown key": `{"org.example.receipt": {"identifier": "x"}}`,
+		"nested id":   `{"org.example.receipt": {"id": "org.example.receipt", "app": "build/Sample.app"}}`,
+		"bad bool":    `{"org.example.receipt": {"app": "build/Sample.app", "relocatable": "maybe"}}`,
+		"bad value":   `{"org.example.receipt": {"app": "build/Sample.app", "postinstall-action": "reboot"}}`,
+		"nested":      `{"org.example.receipt": {"config": "other.json"}}`,
 		"not json":    `id = x`,
 		"two objects": `{} {}`,
+		"empty":       `{"$comment": "none"}`,
 	} {
 		write(bad)
 		if err := BuildCommand([]string{"--config", manifest}); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
+	}
+}
+
+func TestAssembledAndWrite(t *testing.T) {
+	t.Setenv("CRATE_XAR_BACKEND", "xardoz")
+	t.Setenv("CRATE_BOM_BACKEND", "gobom")
+	dir := t.TempDir()
+	app := filepath.Join(dir, "Sample.app")
+	if err := os.MkdirAll(filepath.Join(app, "Contents"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	plist := `<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>org.example.Sample</string>` +
+		`<key>CFBundleShortVersionString</key><string>2.5</string></dict></plist>`
+	if err := os.WriteFile(filepath.Join(app, "Contents", "Info.plist"), []byte(plist), 0644); err != nil {
+		t.Fatal(err)
+	}
+	lib := filepath.Join(dir, "LibraryRoot")
+	if err := os.MkdirAll(filepath.Join(lib, "LaunchDaemons"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(lib, "LaunchDaemons", "org.example.plist"), []byte("plist"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	paths := filepath.Join(dir, "myapp.paths")
+	if err := os.WriteFile(paths, []byte("/opt/sample/bin\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, "mixed.pkg")
+	if err := BuildCommand([]string{
+		"--app", "/Applications==" + app,
+		"--inputdir", "/Library==" + lib,
+		"--file", "/private/etc/paths.d/sample==" + paths,
+		"--id", "org.example.Sample",
+		"--output", out,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	info := string(readXARMember(t, out, "PackageInfo"))
+	if !strings.Contains(info, `install-location="/"`) || !strings.Contains(info, `path="./Applications/Sample.app"`) {
+		t.Fatalf("assembled PackageInfo:\n%s", info)
+	}
+
+	if err := BuildCommand([]string{"--file", paths, "--id", "org.example.file", "--output", filepath.Join(dir, "bad.pkg")}); err == nil {
+		t.Fatal("accepted --file without dest==src")
+	}
+	if err := BuildCommand([]string{"--app", app, "--file", "/private/etc/paths.d/sample==" + paths, "--location", "/Applications", "--id", "org.example.Sample", "--output", filepath.Join(dir, "loc.pkg")}); err == nil {
+		t.Fatal("accepted --location on an assembled build")
+	}
+
+	cfg := filepath.Join(dir, "written.json")
+	if err := BuildCommand([]string{"--app", app, "--write=" + cfg}); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"org.example.Sample"`) || !strings.Contains(string(data), app) {
+		t.Fatalf("written config:\n%s", data)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "org.example.Sample-2.5.0.pkg")); err == nil {
+		t.Fatal("--write built a package")
 	}
 }
 

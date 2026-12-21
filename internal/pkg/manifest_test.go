@@ -128,3 +128,73 @@ func TestScanBinarySyntheticDirs(t *testing.T) {
 		t.Fatal("accepted a binary path outside the payload")
 	}
 }
+
+func TestScanAssembled(t *testing.T) {
+	root := t.TempDir()
+	app := filepath.Join(root, "Sample.app")
+	if err := os.MkdirAll(filepath.Join(app, "Contents"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(app, "Contents", "Info.plist"), []byte(`<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>org.example.Sample</string></dict></plist>`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	lib := filepath.Join(root, "LibraryRoot")
+	if err := os.MkdirAll(filepath.Join(lib, "LaunchDaemons"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(lib, "LaunchDaemons", "org.example.plist"), []byte("plist"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	paths := filepath.Join(root, "myapp.paths")
+	if err := os.WriteFile(paths, []byte("/usr/local/bin\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	m, err := scanAssembled([]Source{
+		{Kind: SourceApp, Src: app, Dest: "/Applications"},
+		{Kind: SourceInputDir, Src: lib, Dest: "/Library"},
+		{Kind: SourceFile, Src: paths, Dest: "/private/etc/paths.d/myapp"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, n := range m.nodes {
+		names = append(names, n.name)
+	}
+	got := strings.Join(names, " ")
+	for _, want := range []string{".", "./Applications", "./Applications/Sample.app", "./Library", "./Library/LaunchDaemons/org.example.plist", "./private/etc/paths.d/myapp"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("assembled tree missing %s: %s", want, got)
+		}
+	}
+	if !m.assembled || m.component || !m.zeroRoot() {
+		t.Fatalf("assembled=%v component=%v", m.assembled, m.component)
+	}
+
+	other := filepath.Join(root, "other")
+	if err := os.WriteFile(other, []byte("x"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := scanAssembled([]Source{
+		{Kind: SourceFile, Src: paths, Dest: "/private/etc/paths.d/myapp"},
+		{Kind: SourceFile, Src: other, Dest: "/private/etc/paths.d/myapp"},
+	}); err == nil {
+		t.Fatal("accepted two files at the same payload path")
+	}
+}
+
+func TestParseSourceArg(t *testing.T) {
+	got, err := ParseSourceArg(SourceFile, "/private/etc/paths.d/myapp==./myapp.paths")
+	if err != nil || got.Dest != "/private/etc/paths.d/myapp" || got.Src != "./myapp.paths" {
+		t.Fatalf("file dest==src: %+v %v", got, err)
+	}
+	if _, err := ParseSourceArg(SourceFile, "./myapp.paths"); err == nil {
+		t.Fatal("accepted --file without dest")
+	}
+	if _, err := ParseSourceArg(SourceApp, "Applications==./MyApp.app"); err == nil {
+		t.Fatal("accepted a relative destination")
+	}
+	if _, err := ParseSourceArg(SourceInputDir, "/Library/../etc==./x"); err == nil {
+		t.Fatal("accepted .. in a destination")
+	}
+}

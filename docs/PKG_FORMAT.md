@@ -456,6 +456,12 @@ The payload root `.` takes the mode and time of the bundle's parent
 directory. In the BOM, Crate sets the root's mode to `0` as Apple does,
 so Installer leaves the install location's own permissions alone.
 
+A package with more than one source, any `dest==src` value, or any `--file`
+sets `install-location` to `/` and writes absolute payload paths such as
+`./Applications/Sample.app` and `./private/etc/paths.d/sample`. The BOM root
+mode is `0` so Installer does not chmod `/`. Bundle rules then follow
+`--inputdir`: every top-level bundle is recorded.
+
 ### Counters
 
 - `numberOfFiles` counts CPIO entries including `.` and directories, excluding

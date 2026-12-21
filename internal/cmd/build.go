@@ -6,21 +6,74 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
+
+type stringList []string
+
+func (s *stringList) String() string { return strings.Join(*s, " ") }
+func (s *stringList) Set(v string) error {
+	*s = append(*s, v)
+	return nil
+}
+
+type writeFlag struct {
+	set  bool
+	path string
+}
+
+func (w *writeFlag) String() string {
+	if w == nil {
+		return ""
+	}
+	return w.path
+}
+func (w *writeFlag) IsBoolFlag() bool { return true }
+func (w *writeFlag) Set(v string) error {
+	w.set = true
+	if v != "" && v != "true" {
+		w.path = v
+	}
+	return nil
+}
+
+type settings struct {
+	apps, dirs, bins, files                         []string
+	output, version, location, binaryPath, scripts  string
+	compression, minOS, postinstall, auth, bundleOW string
+	noXattrs, overwritePerms, relocatable           bool
+	versionChecked, strictID                        bool
+	set                                             map[string]bool
+}
+
+func defaultSettings() settings {
+	return settings{
+		version:        "1.0.0",
+		compression:    "legacy",
+		postinstall:    "none",
+		auth:           "root",
+		overwritePerms: true,
+		versionChecked: true,
+		bundleOW:       "upgrade",
+		strictID:       true,
+		set:            make(map[string]bool),
+	}
+}
 
 // BuildCommand handles the build subcommand
 func BuildCommand(args []string) error {
 	fs := flag.NewFlagSet("build", flag.ExitOnError)
 	var (
-		inputDir        = fs.String("inputdir", "", "Directory whose contents are installed at --location")
-		binary          = fs.String("binary", "", "Single binary file to package")
-		app             = fs.String("app", "", "macOS bundle installed by name inside --location (reads Info.plist for version and id)")
-		output          = fs.String("output", "", "Output .pkg file path")
-		identifier      = fs.String("id", "", "Package identifier (e.g., com.example.app). Defaults to CFBundleIdentifier with --app")
-		version         = fs.String("version", "1.0.0", "Package version. Defaults to CFBundleShortVersionString with --app")
-		installLocation = fs.String("location", "", "Installation location (default: /Applications for --app, /usr/local/bin for --binary, /usr/local for --inputdir)")
-		binaryPath      = fs.String("binary-path", "", "Install path for binary (relative to --location). Default: binary filename")
+		apps            stringList
+		dirs            stringList
+		bins            stringList
+		files           stringList
+		output          = fs.String("output", "", "Output .pkg file path (default: {id}-{version}.pkg)")
+		identifier      = fs.String("id", "", "Package identifier, or with --config the package to build. Defaults to CFBundleIdentifier with a single --app")
+		version         = fs.String("version", "1.0.0", "Package version. Defaults to CFBundleShortVersionString with a single --app")
+		installLocation = fs.String("location", "", "Installation location for a single bare --app, --inputdir or --binary")
+		binaryPath      = fs.String("binary-path", "", "Install path for a single bare --binary, relative to --location. Default: binary filename")
 		scripts         = fs.String("scripts", "", "Directory of install scripts and helper files, like pkgbuild --scripts")
 		noXattrs        = fs.Bool("no-xattrs", false, "Omit AppleDouble extended-attribute sidecars")
 		compression     = fs.String("compression", "legacy", "Payload compression: legacy or gzip (default), pbzx, or latest (pbzx unless --min-os-version is before 10.10)")
@@ -32,153 +85,509 @@ func BuildCommand(args []string) error {
 		versionChecked  = fs.Bool("version-checked", true, "Skip a top-level bundle when a newer version is installed (BundleIsVersionChecked)")
 		bundleOverwrite = fs.String("bundle-overwrite", "upgrade", "Existing top-level bundles: upgrade (replace), update (overwrite, keep extra files) or none (BundleOverwriteAction)")
 		strictID        = fs.Bool("strict-identifier", true, "Only replace an app at the install path with the same bundle identifier (BundleHasStrictIdentifier)")
-		configPath      = fs.String("config", "", "JSON build manifest; its keys are these flag names, and flags on the command line take precedence")
+		configPath      = fs.String("config", "", "JSON manifest of packages nested by id; --id selects one package")
+		write           writeFlag
 	)
+	fs.Var(&apps, "app", "macOS bundle, optionally dest==src; repeatable (reads Info.plist when it is the only --app)")
+	fs.Var(&dirs, "inputdir", "Directory whose contents are installed, optionally dest==src; repeatable")
+	fs.Var(&bins, "binary", "Single binary file, optionally dest==src; repeatable")
+	fs.Var(&files, "file", "File or symlink as dest==src; repeatable")
+	fs.Var(&write, "write", "Write nested JSON config to stdout, or --write=PATH to a file; does not build")
 
 	fs.Usage = func() {
 		fmt.Fprintf(os.Stderr, "Usage: crate build [OPTIONS]\n\n")
 		fmt.Fprintf(os.Stderr, "Options:\n")
 		fs.PrintDefaults()
-		fmt.Fprintf(os.Stderr, "\n  --scripts packs preinstall, postinstall and any helper files for those scripts.\n")
+		fmt.Fprintf(os.Stderr, "\n  Source flags are repeatable and accept dest==src, for example --file /private/etc/paths.d/myapp==./myapp.paths.\n")
+		fmt.Fprintf(os.Stderr, "  --scripts packs preinstall, postinstall and any helper files for those scripts.\n")
 		fmt.Fprintf(os.Stderr, "  Extended attributes are stored as ._ AppleDouble sidecars unless --no-xattrs is set.\n")
 		fmt.Fprintf(os.Stderr, "\nExamples:\n")
 		fmt.Fprintf(os.Stderr, "  # Package a macOS app bundle (auto-detects version and id from Info.plist):\n")
 		fmt.Fprintf(os.Stderr, "  crate build --app ./MyApp.app --output MyApp.pkg\n\n")
-		fmt.Fprintf(os.Stderr, "  # Package a directory:\n")
-		fmt.Fprintf(os.Stderr, "  crate build --inputdir ./app --output app.pkg --id com.example.app\n\n")
-		fmt.Fprintf(os.Stderr, "  # Package a single binary:\n")
-		fmt.Fprintf(os.Stderr, "  crate build --binary ./myapp --output myapp.pkg --id com.example.myapp\n\n")
-		fmt.Fprintf(os.Stderr, "  # Build from a JSON manifest, overriding its version:\n")
-		fmt.Fprintf(os.Stderr, "  crate build --config crate.json --version 2.0.1\n")
+		fmt.Fprintf(os.Stderr, "  # Package an app with Library files and a paths.d helper:\n")
+		fmt.Fprintf(os.Stderr, "  crate build --app /Applications==./MyApp.app --inputdir /Library==./Library --file /private/etc/paths.d/myapp==./myapp.paths --id com.example.myapp\n\n")
+		fmt.Fprintf(os.Stderr, "  # Build every package in a JSON manifest, or one package:\n")
+		fmt.Fprintf(os.Stderr, "  crate build --config crate.json\n")
+		fmt.Fprintf(os.Stderr, "  crate build --config crate.json --id com.example.myapp --version 2.0.1\n")
 	}
 
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	set := make(map[string]bool)
-	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	cli := defaultSettings()
+	cli.apps, cli.dirs, cli.bins, cli.files = slices.Clone(apps), slices.Clone(dirs), slices.Clone(bins), slices.Clone(files)
+	cli.output, cli.version, cli.location, cli.binaryPath, cli.scripts = *output, *version, *installLocation, *binaryPath, *scripts
+	cli.compression, cli.minOS, cli.postinstall, cli.auth, cli.bundleOW = *compression, *minOSVersion, *postinstall, *auth, *bundleOverwrite
+	cli.noXattrs, cli.overwritePerms, cli.relocatable = *noXattrs, *overwritePerms, *relocatable
+	cli.versionChecked, cli.strictID = *versionChecked, *strictID
+	fs.Visit(func(f *flag.Flag) { cli.set[f.Name] = true })
+
+	var packages []configPackage
+	configBase := ""
 	if *configPath != "" {
-		if err := applyManifest(fs, *configPath, set); err != nil {
-			return err
-		}
-	}
-
-	inputCount := 0
-	for _, input := range []string{*inputDir, *binary, *app} {
-		if input != "" {
-			inputCount++
-		}
-	}
-	if inputCount == 0 {
-		return fmt.Errorf("one of --app, --inputdir, or --binary is required")
-	}
-	if inputCount > 1 {
-		return fmt.Errorf("cannot specify multiple input methods (use only one of --app, --inputdir, or --binary)")
-	}
-	if *output == "" {
-		return fmt.Errorf("--output is required")
-	}
-
-	var config pkg.BuildConfig
-	switch {
-	case *app != "":
-		appAbs, err := directory(*app, "--app")
+		var err error
+		packages, configBase, err = loadConfig(*configPath)
 		if err != nil {
 			return err
 		}
-		info, err := pkg.ParseInfoPlist(appAbs)
-		if err != nil {
-			return fmt.Errorf("failed to parse Info.plist: %w", err)
-		}
-		if !set["id"] {
-			*identifier = info.Identifier
-		}
-		if !set["version"] {
-			*version = pkg.PackageVersion(info.ShortVersion)
-		}
-		if !set["location"] {
-			*installLocation = "/Applications"
-		}
-		config.App = appAbs
-	case *binary != "":
-		if !set["location"] {
-			*installLocation = "/usr/local/bin"
-		}
-		binaryAbs, err := filepath.Abs(*binary)
-		if err != nil {
-			return fmt.Errorf("invalid binary path: %w", err)
-		}
-		info, err := os.Stat(binaryAbs)
-		if err != nil {
-			return fmt.Errorf("binary file does not exist: %w", err)
-		}
-		if info.IsDir() {
-			return fmt.Errorf("--binary must be a file, not a directory (use --inputdir for directories)")
-		}
-		config.BinaryFile = binaryAbs
-		config.BinaryPath = filepath.Base(binaryAbs)
-		if *binaryPath != "" {
-			config.BinaryPath = *binaryPath
-		}
-	default:
-		if !set["location"] {
-			*installLocation = "/usr/local"
-		}
-		dirAbs, err := directory(*inputDir, "--inputdir")
-		if err != nil {
-			return err
-		}
-		config.InputDir = dirAbs
 	}
 
-	if *identifier == "" {
-		return fmt.Errorf("--id is required (or use --app to auto-detect from Info.plist)")
-	}
-
-	outputAbs, err := filepath.Abs(*output)
+	jobs, err := planJobs(*configPath, *identifier, cli, packages, configBase, write.set)
 	if err != nil {
-		return fmt.Errorf("invalid output path: %w", err)
+		return err
+	}
+	if write.set {
+		out := make([]configPackage, len(jobs))
+		for i, job := range jobs {
+			out[i] = configPackage{id: job.id, values: job.writeValues}
+		}
+		return writeConfig(write.path, out)
+	}
+
+	seenOut := make(map[string]string)
+	for _, job := range jobs {
+		if prev, ok := seenOut[job.output]; ok {
+			return fmt.Errorf("packages %s and %s both write %s", prev, job.id, job.output)
+		}
+		seenOut[job.output] = job.id
+		if err := buildJob(job); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type job struct {
+	id          string
+	settings    settings
+	output      string
+	writeValues map[string]any
+	configBase  string
+}
+
+func planJobs(configPath, identifier string, cli settings, packages []configPackage, configBase string, writing bool) ([]job, error) {
+	if configPath == "" {
+		s := cli
+		id, err := resolveCLIID(identifier, s)
+		if err != nil {
+			return nil, err
+		}
+		j, err := finishJob(id, s, "", writing)
+		if err != nil {
+			return nil, err
+		}
+		j.writeValues = cliWriteValues(id, cli)
+		return []job{j}, nil
+	}
+
+	selected := packages
+	overrides := len(packages) == 1 || identifier != ""
+	if identifier != "" {
+		selected = nil
+		for _, p := range packages {
+			if p.id == identifier {
+				selected = []configPackage{p}
+				break
+			}
+		}
+		if selected == nil {
+			return nil, fmt.Errorf("--config %s: no package %q", configPath, identifier)
+		}
+	} else if len(packages) > 1 {
+		if err := rejectPackageFlags(cli); err != nil {
+			return nil, err
+		}
+	}
+
+	jobs := make([]job, 0, len(selected))
+	for _, p := range selected {
+		s := defaultSettings()
+		if overrides {
+			s = cli
+			s.apps, s.dirs, s.bins, s.files = slices.Clone(cli.apps), slices.Clone(cli.dirs), slices.Clone(cli.bins), slices.Clone(cli.files)
+			s.set = cloneSet(cli.set)
+		}
+		resolved := resolvePackagePaths(configBase, p.values)
+		if err := applyPackageSettings(&s, resolved, overrides); err != nil {
+			return nil, err
+		}
+		j, err := finishJob(p.id, s, configBase, writing)
+		if err != nil {
+			return nil, err
+		}
+		j.writeValues = mergedWriteValues(p.values, cli, overrides)
+		j.configBase = configBase
+		jobs = append(jobs, j)
+	}
+	return jobs, nil
+}
+
+func rejectPackageFlags(cli settings) error {
+	for name := range cli.set {
+		switch name {
+		case "config", "write":
+		default:
+			return fmt.Errorf("--%s cannot be used with a multi-package --config unless --id selects one package", name)
+		}
+	}
+	return nil
+}
+
+func applyPackageSettings(s *settings, values map[string]any, overrides bool) error {
+	applyList := func(key string, dst *[]string) {
+		if overrides && s.set[key] {
+			return
+		}
+		if value, ok := values[key]; ok {
+			*dst = stringListValue(value)
+			s.set[key] = true
+		}
+	}
+	applyList("app", &s.apps)
+	applyList("inputdir", &s.dirs)
+	applyList("binary", &s.bins)
+	applyList("file", &s.files)
+
+	applyString := func(key string, dst *string) error {
+		if overrides && s.set[key] {
+			return nil
+		}
+		value, ok := values[key]
+		if !ok {
+			return nil
+		}
+		str, ok := value.(string)
+		if !ok {
+			return fmt.Errorf("%s must be a string", key)
+		}
+		*dst = str
+		s.set[key] = true
+		return nil
+	}
+	for _, pair := range []struct {
+		key string
+		dst *string
+	}{
+		{"output", &s.output}, {"version", &s.version}, {"location", &s.location},
+		{"binary-path", &s.binaryPath}, {"scripts", &s.scripts}, {"compression", &s.compression},
+		{"min-os-version", &s.minOS}, {"postinstall-action", &s.postinstall}, {"auth", &s.auth},
+		{"bundle-overwrite", &s.bundleOW},
+	} {
+		if err := applyString(pair.key, pair.dst); err != nil {
+			return err
+		}
+	}
+	applyBool := func(key string, dst *bool) error {
+		if overrides && s.set[key] {
+			return nil
+		}
+		value, ok := values[key]
+		if !ok {
+			return nil
+		}
+		switch v := value.(type) {
+		case bool:
+			*dst = v
+		case string:
+			if v != "true" && v != "false" {
+				return fmt.Errorf("%s must be a boolean", key)
+			}
+			*dst = v == "true"
+		default:
+			return fmt.Errorf("%s must be a boolean", key)
+		}
+		s.set[key] = true
+		return nil
+	}
+	for _, pair := range []struct {
+		key string
+		dst *bool
+	}{
+		{"no-xattrs", &s.noXattrs}, {"overwrite-permissions", &s.overwritePerms},
+		{"relocatable", &s.relocatable}, {"version-checked", &s.versionChecked},
+		{"strict-identifier", &s.strictID},
+	} {
+		if err := applyBool(pair.key, pair.dst); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func resolveCLIID(identifier string, s settings) (string, error) {
+	if identifier != "" {
+		return identifier, nil
+	}
+	if len(s.apps) == 1 && sourceCount(s) >= 1 {
+		src, err := pkg.ParseSourceArg(pkg.SourceApp, s.apps[0])
+		if err != nil {
+			return "", err
+		}
+		info, err := pkg.ParseInfoPlist(src.Src)
+		if err != nil {
+			return "", fmt.Errorf("failed to parse Info.plist: %w", err)
+		}
+		if info.Identifier == "" {
+			return "", fmt.Errorf("--id is required (or use a single --app to auto-detect from Info.plist)")
+		}
+		return info.Identifier, nil
+	}
+	return "", fmt.Errorf("--id is required (or use a single --app to auto-detect from Info.plist)")
+}
+
+func finishJob(id string, s settings, configBase string, writing bool) (job, error) {
+	if sourceCount(s) == 0 {
+		return job{}, fmt.Errorf("one of --app, --inputdir, --binary, or --file is required")
+	}
+	if _, err := resolvedSources(s); err != nil {
+		return job{}, err
+	}
+	version := s.version
+	if !s.set["version"] && len(s.apps) == 1 {
+		src, err := pkg.ParseSourceArg(pkg.SourceApp, s.apps[0])
+		if err != nil {
+			return job{}, err
+		}
+		info, err := pkg.ParseInfoPlist(src.Src)
+		if err != nil {
+			return job{}, fmt.Errorf("failed to parse Info.plist: %w", err)
+		}
+		version = pkg.PackageVersion(info.ShortVersion)
+	}
+	s.version = version
+	output := s.output
+	if output == "" {
+		if err := safeOutputName(id, version); err != nil {
+			return job{}, err
+		}
+		output = id + "-" + version + ".pkg"
+		if configBase != "" {
+			output = filepath.Join(configBase, output)
+		}
+	}
+	if writing {
+		return job{id: id, settings: s, output: output}, nil
+	}
+	outputAbs, err := filepath.Abs(output)
+	if err != nil {
+		return job{}, fmt.Errorf("invalid output path: %w", err)
 	}
 	if !strings.HasSuffix(outputAbs, ".pkg") {
 		outputAbs += ".pkg"
 	}
-	config.OutputPath = outputAbs
-	config.Identifier = *identifier
-	config.Version = *version
-	config.InstallLocation = *installLocation
-	config.NoXattrs = *noXattrs
-	config.Compression = *compression
-	config.MinOSVersion = *minOSVersion
-	var stats pkg.BuildStats
-	config.Stats = &stats
-	config.Rules = pkg.Rules{
-		PostInstallAction:  *postinstall,
-		Auth:               *auth,
-		KeepPermissions:    !*overwritePerms,
-		Relocatable:        *relocatable,
-		NoVersionCheck:     !*versionChecked,
-		BundleOverwrite:    *bundleOverwrite,
-		NoStrictIdentifier: !*strictID,
+	return job{id: id, settings: s, output: outputAbs}, nil
+}
+
+func sourceCount(s settings) int {
+	return len(s.apps) + len(s.dirs) + len(s.bins) + len(s.files)
+}
+
+func resolvedSources(s settings) ([]pkg.Source, error) {
+	var sources []pkg.Source
+	add := func(kind string, args []string) error {
+		for _, arg := range args {
+			src, err := pkg.ParseSourceArg(kind, arg)
+			if err != nil {
+				return err
+			}
+			sources = append(sources, src)
+		}
+		return nil
+	}
+	if err := add(pkg.SourceApp, s.apps); err != nil {
+		return nil, err
+	}
+	if err := add(pkg.SourceInputDir, s.dirs); err != nil {
+		return nil, err
+	}
+	if err := add(pkg.SourceBinary, s.bins); err != nil {
+		return nil, err
+	}
+	if err := add(pkg.SourceFile, s.files); err != nil {
+		return nil, err
+	}
+	return sources, nil
+}
+
+func compatBuild(sources []pkg.Source) bool {
+	return len(sources) == 1 && sources[0].Kind != pkg.SourceFile && sources[0].Dest == ""
+}
+
+func buildJob(j job) error {
+	s := j.settings
+	sources, err := resolvedSources(s)
+	if err != nil {
+		return err
+	}
+	compat := compatBuild(sources)
+	if !compat && (s.set["location"] || s.location != "") {
+		return fmt.Errorf("--location applies only to a single bare --app, --inputdir or --binary")
+	}
+	if !compat && s.binaryPath != "" {
+		return fmt.Errorf("--binary-path applies only to a single bare --binary")
+	}
+
+	config := pkg.BuildConfig{
+		Sources:      sources,
+		Identifier:   j.id,
+		Version:      s.version,
+		NoXattrs:     s.noXattrs,
+		Compression:  s.compression,
+		MinOSVersion: s.minOS,
+		OutputPath:   j.output,
+		Rules: pkg.Rules{
+			PostInstallAction:  s.postinstall,
+			Auth:               s.auth,
+			KeepPermissions:    !s.overwritePerms,
+			Relocatable:        s.relocatable,
+			NoVersionCheck:     !s.versionChecked,
+			BundleOverwrite:    s.bundleOW,
+			NoStrictIdentifier: !s.strictID,
+		},
+	}
+	if compat {
+		switch sources[0].Kind {
+		case pkg.SourceApp:
+			appAbs, err := directory(sources[0].Src, "--app")
+			if err != nil {
+				return err
+			}
+			config.Sources[0].Src = appAbs
+			if !s.set["location"] {
+				s.location = "/Applications"
+			}
+		case pkg.SourceBinary:
+			if !s.set["location"] {
+				s.location = "/usr/local/bin"
+			}
+			binaryAbs, err := filepath.Abs(sources[0].Src)
+			if err != nil {
+				return fmt.Errorf("invalid binary path: %w", err)
+			}
+			info, err := os.Stat(binaryAbs)
+			if err != nil {
+				return fmt.Errorf("binary file does not exist: %w", err)
+			}
+			if info.IsDir() {
+				return fmt.Errorf("--binary must be a file, not a directory (use --inputdir for directories)")
+			}
+			config.Sources[0].Src = binaryAbs
+			config.BinaryPath = filepath.Base(binaryAbs)
+			if s.binaryPath != "" {
+				config.BinaryPath = s.binaryPath
+			}
+		default:
+			if !s.set["location"] {
+				s.location = "/usr/local"
+			}
+			dirAbs, err := directory(sources[0].Src, "--inputdir")
+			if err != nil {
+				return err
+			}
+			config.Sources[0].Src = dirAbs
+		}
+		config.InstallLocation = s.location
+	} else {
+		for i, src := range sources {
+			abs, err := filepath.Abs(src.Src)
+			if err != nil {
+				return fmt.Errorf("invalid %s path: %w", src.Kind, err)
+			}
+			config.Sources[i].Src = abs
+		}
+		config.InstallLocation = "/"
 	}
 	if err := config.Rules.Validate(); err != nil {
 		return err
 	}
-	if *scripts != "" {
-		scriptsAbs, err := directory(*scripts, "--scripts")
+	if s.scripts != "" {
+		scriptsAbs, err := directory(s.scripts, "--scripts")
 		if err != nil {
 			return err
 		}
 		config.ScriptsDir = scriptsAbs
 	}
-
-	fmt.Printf("Building package %s version %s...\n", *identifier, *version)
+	var stats pkg.BuildStats
+	config.Stats = &stats
+	fmt.Printf("Building package %s version %s...\n", j.id, s.version)
 	if err := pkg.Build(config); err != nil {
 		return fmt.Errorf("failed to build package: %w", err)
 	}
-
-	fmt.Printf("Package created successfully: %s\n", outputAbs)
+	fmt.Printf("Package created successfully: %s\n", j.output)
 	printStats(os.Stdout, stats)
 	return nil
+}
+
+func safeOutputName(id, version string) error {
+	if id == "" || version == "" || strings.Contains(id, "/") || strings.Contains(version, "/") || id == "." || id == ".." || version == "." || version == ".." {
+		return fmt.Errorf("cannot derive output name from id %q and version %q", id, version)
+	}
+	return nil
+}
+
+func cliWriteValues(id string, cli settings) map[string]any {
+	values := make(map[string]any)
+	putList := func(key string, list []string) {
+		if len(list) == 1 {
+			values[key] = list[0]
+		} else if len(list) > 1 {
+			values[key] = slices.Clone(list)
+		}
+	}
+	putList("app", cli.apps)
+	putList("inputdir", cli.dirs)
+	putList("binary", cli.bins)
+	putList("file", cli.files)
+	put := func(key, value string) {
+		if cli.set[key] {
+			values[key] = value
+		}
+	}
+	put("output", cli.output)
+	put("version", cli.version)
+	put("location", cli.location)
+	put("binary-path", cli.binaryPath)
+	put("scripts", cli.scripts)
+	put("compression", cli.compression)
+	put("min-os-version", cli.minOS)
+	put("postinstall-action", cli.postinstall)
+	put("auth", cli.auth)
+	put("bundle-overwrite", cli.bundleOW)
+	putBool := func(key string, value bool) {
+		if cli.set[key] {
+			values[key] = value
+		}
+	}
+	putBool("no-xattrs", cli.noXattrs)
+	putBool("overwrite-permissions", cli.overwritePerms)
+	putBool("relocatable", cli.relocatable)
+	putBool("version-checked", cli.versionChecked)
+	putBool("strict-identifier", cli.strictID)
+	_ = id
+	return values
+}
+
+func mergedWriteValues(raw map[string]any, cli settings, overrides bool) map[string]any {
+	values := make(map[string]any, len(raw))
+	for key, value := range raw {
+		values[key] = value
+	}
+	if !overrides {
+		return values
+	}
+	cliValues := cliWriteValues("", cli)
+	for key, value := range cliValues {
+		values[key] = value
+	}
+	return values
+}
+
+func cloneSet(set map[string]bool) map[string]bool {
+	out := make(map[string]bool, len(set))
+	for key, value := range set {
+		out[key] = value
+	}
+	return out
 }
 
 func directory(path, flag string) (string, error) {

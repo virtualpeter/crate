@@ -43,10 +43,15 @@ type node struct {
 type manifest struct {
 	nodes     []node
 	component bool           // the root is synthetic and excluded from the counters
+	assembled bool           // mixed or dest==src payload installed at /
 	dirs      map[string]int // directory name to node index
 	firsts    map[int]int    // hard-link group to the index of its first name
 	sums      []uint32       // POSIX cksum of each regular file's first name
 	summed    []bool
+}
+
+func (m *manifest) zeroRoot() bool {
+	return m.component || m.assembled
 }
 
 type inode struct{ dev, ino uint64 }
@@ -195,6 +200,228 @@ func scanBinary(binary, rel string) (*manifest, error) {
 	}
 	m.add(n)
 	return m.finish(), nil
+}
+
+// scanFile describes one regular file or symlink at a relative path, below
+// synthetic 0755 directories.
+func scanFile(src, rel string) (*manifest, error) {
+	if rel == "" {
+		rel = filepath.Base(src)
+	}
+	if !filepath.IsLocal(rel) {
+		return nil, fmt.Errorf("invalid relative file path %q", rel)
+	}
+	info, err := os.Lstat(src)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() && info.Mode()&os.ModeSymlink == 0 {
+		return nil, fmt.Errorf("%s: expected a regular file or symlink", src)
+	}
+	m := &manifest{}
+	now := time.Now()
+	m.add(syntheticDir(".", os.ModeDir|0755, syscall.S_IFDIR|0755, now))
+	parts := strings.Split(filepath.ToSlash(filepath.Clean(rel)), "/")
+	name := "."
+	for _, dir := range parts[:len(parts)-1] {
+		name += "/" + dir
+		m.add(syntheticDir(name, os.ModeDir|0755, syscall.S_IFDIR|0755, now))
+	}
+	n, err := statNode(name+"/"+parts[len(parts)-1], src, info)
+	if err != nil {
+		return nil, err
+	}
+	m.add(n)
+	return m.finish(), nil
+}
+
+func scanBundleAt(bundle, payload string) (*manifest, error) {
+	m := &manifest{}
+	if err := m.walk(filepath.Clean(bundle), payload, false); err != nil {
+		return nil, err
+	}
+	return m.finish(), nil
+}
+
+func scanAssembled(sources []Source) (*manifest, error) {
+	resolved, err := resolveAssembled(sources)
+	if err != nil {
+		return nil, err
+	}
+	byName := make(map[string]node)
+	for _, s := range resolved {
+		part, err := scanSourceAt(s)
+		if err != nil {
+			return nil, err
+		}
+		for _, n := range part.nodes {
+			if err := mergeNode(byName, n); err != nil {
+				return nil, err
+			}
+		}
+	}
+	now := time.Now()
+	if _, ok := byName["."]; !ok {
+		byName["."] = syntheticDir(".", os.ModeDir|0755, syscall.S_IFDIR|0755, now)
+	}
+	if err := ensureParents(byName, now); err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(byName))
+	for name := range byName {
+		names = append(names, name)
+	}
+	slices.SortFunc(names, comparePayloadNames)
+	nodes := make([]node, len(names))
+	for i, name := range names {
+		nodes[i] = byName[name]
+		nodes[i].children = 0
+	}
+	regroupNodeLinks(nodes)
+	m := &manifest{assembled: true}
+	for _, n := range nodes {
+		m.add(n)
+	}
+	return m.finish(), nil
+}
+
+func scanSourceAt(s Source) (*manifest, error) {
+	switch s.Kind {
+	case SourceApp:
+		info, err := os.Stat(s.Src)
+		if err != nil {
+			return nil, err
+		}
+		if !info.IsDir() {
+			return nil, fmt.Errorf("%s: expected a bundle directory", s.Src)
+		}
+		return scanBundleAt(s.Src, payloadName(s.Dest))
+	case SourceInputDir:
+		info, err := os.Stat(s.Src)
+		if err != nil {
+			return nil, err
+		}
+		if !info.IsDir() {
+			return nil, fmt.Errorf("%s: expected a directory", s.Src)
+		}
+		part, err := scanDirectory(s.Src, true)
+		if err != nil {
+			return nil, err
+		}
+		prefix := payloadName(s.Dest)
+		for i := range part.nodes {
+			part.nodes[i].name = remapName(part.nodes[i].name, prefix)
+		}
+		return part, nil
+	case SourceBinary:
+		rel := strings.TrimPrefix(payloadName(s.Dest), "./")
+		if payloadName(s.Dest) == "." {
+			return nil, fmt.Errorf("binary destination %q is not a file path", s.Dest)
+		}
+		return scanBinary(s.Src, rel)
+	case SourceFile:
+		if payloadName(s.Dest) == "." {
+			return nil, fmt.Errorf("file destination %q is not a file path", s.Dest)
+		}
+		rel := strings.TrimPrefix(payloadName(s.Dest), "./")
+		return scanFile(s.Src, rel)
+	default:
+		return nil, fmt.Errorf("unknown source kind %q", s.Kind)
+	}
+}
+
+func remapName(name, prefix string) string {
+	if prefix == "." {
+		return name
+	}
+	if name == "." {
+		return prefix
+	}
+	return prefix + strings.TrimPrefix(name, ".")
+}
+
+func mergeNode(byName map[string]node, n node) error {
+	old, ok := byName[n.name]
+	if !ok {
+		byName[n.name] = n
+		return nil
+	}
+	if old.mode.IsDir() && n.mode.IsDir() {
+		if old.source == "" && n.source != "" {
+			byName[n.name] = n
+		}
+		return nil
+	}
+	return fmt.Errorf("payload path %s is provided by both %s and %s", n.name, nodeOrigin(old), nodeOrigin(n))
+}
+
+func nodeOrigin(n node) string {
+	if n.source != "" {
+		return n.source
+	}
+	return "a generated directory"
+}
+
+func ensureParents(byName map[string]node, now time.Time) error {
+	for name := range byName {
+		for parent := parentName(name); parent != ""; parent = parentName(parent) {
+			if existing, ok := byName[parent]; ok {
+				if !existing.mode.IsDir() {
+					return fmt.Errorf("payload path %s is a file, but %s needs it as a directory", parent, name)
+				}
+				continue
+			}
+			byName[parent] = syntheticDir(parent, os.ModeDir|0755, syscall.S_IFDIR|0755, now)
+		}
+	}
+	return nil
+}
+
+func parentName(name string) string {
+	if name == "." {
+		return ""
+	}
+	i := strings.LastIndexByte(name, '/')
+	if i <= 0 {
+		return "."
+	}
+	return name[:i]
+}
+
+func comparePayloadNames(a, b string) int {
+	if a == b {
+		return 0
+	}
+	if a == "." {
+		return -1
+	}
+	if b == "." {
+		return 1
+	}
+	ap := strings.Split(strings.TrimPrefix(a, "./"), "/")
+	bp := strings.Split(strings.TrimPrefix(b, "./"), "/")
+	for i := 0; i < len(ap) && i < len(bp); i++ {
+		if ap[i] != bp[i] {
+			return strings.Compare(ap[i], bp[i])
+		}
+	}
+	return len(ap) - len(bp)
+}
+
+func regroupNodeLinks(nodes []node) {
+	groups := make(map[inode]int)
+	for i := range nodes {
+		n := &nodes[i]
+		n.group = 0
+		if n.source == "" || !n.mode.IsRegular() || n.nlink <= 1 {
+			continue
+		}
+		key := inode{n.dev, n.ino}
+		if groups[key] == 0 {
+			groups[key] = len(groups) + 1
+		}
+		n.group = groups[key]
+	}
 }
 
 func syntheticDir(name string, mode os.FileMode, unix uint32, mtime time.Time) node {
@@ -406,7 +633,7 @@ func (m *manifest) bomEntries() ([]gobom.Entry, error) {
 		}
 		entries[i] = e
 	}
-	if m.component {
+	if m.zeroRoot() {
 		entries[0].Mode = 0
 	}
 	return entries, nil

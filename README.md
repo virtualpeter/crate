@@ -34,31 +34,36 @@ GOOS=darwin GOARCH=amd64 go build -o crate-darwin-amd64
 
 ### Build Command
 
-Create a macOS `.pkg` installer from a directory, app bundle or single binary:
+Create a macOS `.pkg` installer from directories, app bundles, binaries and files:
 
 ```bash
 # Package a directory
-crate build --inputdir <directory> --output <output.pkg> --id <package-id> [options]
+crate build --inputdir <directory> --id <package-id> [options]
 
 # Package a single binary
-crate build --binary <binary-file> --output <output.pkg> --id <package-id> [options]
+crate build --binary <binary-file> --id <package-id> [options]
+
+# Package an app with files that install elsewhere
+crate build --app /Applications==./MyApp.app --inputdir /Library==./Library --file /private/etc/paths.d/myapp==./myapp.paths --id com.example.myapp
 ```
 
 ### Options
 
-- `--inputdir`: Input directory containing files to package
-- `--app`: macOS bundle, installed by name inside `--location`, like `pkgbuild --component`. The identifier and version default to `CFBundleIdentifier` and `CFBundleShortVersionString`. XML and binary plists are both supported.
-- `--binary`: Single regular file. Set its executable permissions before packaging.
-- `--binary-path`: Install path for binary (relative to `--location`). Default: binary filename
-- `--output` (required): Output path for the `.pkg` file
-- `--id` (required): Package identifier (e.g., `com.example.app`). This is also the receipt name that `pkgutil --pkgs` lists after installation.
+- `--inputdir`: Directory whose contents are installed. Repeatable. `dest==src` installs those contents at `dest`.
+- `--app`: macOS bundle, installed by name. Repeatable. `dest==src` uses `dest` as the parent directory, or as the full bundle path when `dest` ends in `.app`. A lone `--app` defaults the identifier and version to `CFBundleIdentifier` and `CFBundleShortVersionString`. XML and binary plists are both supported.
+- `--binary`: Single regular file. Repeatable. `dest==src` installs the file at `dest`; a trailing slash on `dest` keeps the source filename. Set executable permissions before packaging.
+- `--file`: Regular file or symlink as `dest==src`. Repeatable. A trailing slash on `dest` keeps the source filename.
+- `--binary-path`: Install path for a single bare `--binary` (relative to `--location`). Default: binary filename
+- `--output`: Output path for the `.pkg` file. Default: `{id}-{version}.pkg`
+- `--id`: Package identifier (e.g., `com.example.app`). This is also the receipt name that `pkgutil --pkgs` lists after installation. With `--config`, `--id` selects that package from the manifest.
 - `--version`: Package version (default: `1.0.0`)
-- `--location`: Installation location on target system (default: `/usr/local/bin` for binaries, `/usr/local` for directories)
+- `--location`: Installation location for a single bare `--app`, `--inputdir` or `--binary` (default: `/Applications`, `/usr/local` or `/usr/local/bin`)
 - `--scripts`: Directory of install scripts. `preinstall` and `postinstall` are recorded in PackageInfo. Every other file in the directory is archived with them so the scripts can use it after Installer unpacks `Scripts`.
 - `--no-xattrs`: Omit AppleDouble `._` sidecars. By default Crate stores extended attributes the way `pkgbuild` does.
 - `--compression`: Payload compression. `legacy` or `gzip` (default) is gzip, which every macOS version reads. `pbzx` and `latest` write the LZMA2-based format that `pkgbuild --compression latest` uses: about 30% smaller than gzip, and several times slower to build. It needs macOS 10.10 or later. `latest` falls back to gzip when `--min-os-version` is older than 10.10; `pbzx` fails instead. `--scripts` stays gzip.
 - `--min-os-version`: Records `minimumSystemVersion` in PackageInfo, as `pkgbuild --min-os-version` does. With `pbzx` it defaults to `12.0`.
-- `--config`: Read settings from a JSON manifest (see below).
+- `--config`: Read packages from a JSON manifest (see below).
+- `--write`: Write the nested JSON manifest to stdout and do not build. `--write=crate.json` writes that file instead.
 
 Install behaviour, recorded in PackageInfo. The defaults match `pkgbuild`:
 
@@ -99,32 +104,40 @@ the memory line shows the Go runtime's total instead.
 
 ### JSON manifest
 
-`--config` reads every setting from one file. Keys are the option names
-without `--`; values are strings, booleans or numbers. Relative `inputdir`,
-`app`, `binary`, `scripts` and `output` paths are resolved from the manifest's
-directory. Options on the command line take precedence, and an input given
-on the command line replaces the manifest's. Keys beginning with `$` are
-ignored, so `$comment` can hold notes.
+`--config` reads packages nested under their ids. `crate build --config crate.json`
+builds every package. `--id` builds only that package, and other flags then
+override its settings. Source keys take a string or an array of strings.
+Relative source, `scripts` and `output` paths are resolved from the manifest's
+directory. A `dest==src` value resolves only the host `src` side. An omitted
+`output` becomes `{id}-{version}.pkg` beside the manifest. Keys beginning with
+`$` are ignored, so `$comment` can hold notes. The package id is the object
+key; a nested `"id"` is rejected.
 
 ```json
 {
   "$comment": "crate build --config crate.json",
-  "app": "build/MyApp.app",
-  "output": "dist/MyApp.pkg",
-  "id": "com.example.myapp",
-  "scripts": "packaging/scripts",
-  "compression": "pbzx",
-  "min-os-version": "14.0",
-  "postinstall-action": "restart",
-  "version-checked": false
+  "com.example.myapp": {
+    "app": "/Applications==build/MyApp.app",
+    "inputdir": ["/Library==packaging/Library"],
+    "file": ["/private/etc/paths.d/myapp==packaging/myapp.paths"],
+    "scripts": "packaging/scripts",
+    "compression": "pbzx",
+    "min-os-version": "14.0",
+    "postinstall-action": "restart",
+    "version-checked": false
+  }
 }
 ```
 
 ```bash
-crate build --config crate.json --version 2.0.1
+crate build --config crate.json --id com.example.myapp --version 2.0.1
+crate build --app ./MyApp.app --write=crate.json
 ```
 
-Choose exactly one of `--inputdir`, `--app` or `--binary`. Directory trees
+A single bare `--inputdir`, `--app` or `--binary` keeps the old payload layout
+and default `--location`. Any other combination, including `dest==src` or
+`--file`, installs at `/` and writes absolute payload paths such as
+`./Applications/MyApp.app`. Install scripts then see `$2` as `/`. Directory trees
 preserve symlink targets (including dangling links), regular-file hard links
 and modification times. Like `pkgbuild --root`, `--inputdir` leaves out
 `.svn` and `CVS` directories and `.DS_Store` files. It also leaves out `.git`
@@ -161,8 +174,7 @@ crate build \
 ```bash
 # Installs /Applications/MyApp.app; id and version come from Info.plist
 crate build \
-  --app ./MyApp.app \
-  --output MyApp.pkg
+  --app ./MyApp.app
 
 # Override auto-detected values if needed
 crate build \
@@ -170,6 +182,13 @@ crate build \
   --output MyApp.pkg \
   --version 2.0.0 \
   --location /Applications
+
+# App plus Library files and a paths.d helper; installs at /
+crate build \
+  --app /Applications==./MyApp.app \
+  --inputdir /Library==./packaging/Library \
+  --file /private/etc/paths.d/myapp==./packaging/myapp.paths \
+  --id com.example.myapp
 ```
 
 #### Packaging a Single Binary
@@ -261,6 +280,7 @@ crate/
 │   ├── pkg/                   # Package building logic
 │   │   ├── builder.go        # Main package builder
 │   │   ├── manifest.go       # One-pass source snapshot and streaming payload
+│   │   ├── source.go         # dest==src parsing and assembled install paths
 │   │   ├── pgzip.go          # Parallel single-member gzip writer
 │   │   ├── xar_backend.go    # XAR backend abstraction
 │   │   ├── xardoz_backend.go # xardoz backend (pure Go)
@@ -332,7 +352,7 @@ go run . build --inputdir ./testdata --output test.pkg --id com.example.test
 - **Payload**: Maximum file size is 8 GiB minus one byte. Devices, sockets and FIFOs are unsupported.
 - **Signing**: Packages are unsigned. Distribution signing (`productsign`) and notarization are separate steps.
 - **Install Scripts**: `--scripts` archives the directory and records `preinstall` and `postinstall`. Bundle-specific component-plist scripts are not supported.
-- **Distribution Packages**: Crate builds single-component packages only.
+- **Distribution Packages**: Crate builds component packages only. A nested `--config` writes one `.pkg` per id; it does not wrap them in a product archive.
 - **Options**: No `--filter`, `--ownership` or `--nopayload`. Bundle rules are flags rather than a `--component-plist`, and apply to every top-level bundle; per-bundle scripts and `BundlePreviousNames` are not supported. Compression is gzip or pbzx; Crate has no other formats such as LZFSE.
 - **Metadata**: Ownership is always `root:wheel`. ACLs are not packaged. Extended attributes and resource forks are stored as AppleDouble sidecars unless `--no-xattrs` is set. Linux builds can read `user.*` attributes only.
 - **Installation**: The tests read and extract packages without installing them. Check first installs and upgrades on a disposable Mac or VM.

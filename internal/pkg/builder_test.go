@@ -521,3 +521,66 @@ func TestBuildStats(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildAssembled(t *testing.T) {
+	t.Setenv("CRATE_XAR_BACKEND", "xardoz")
+	t.Setenv("CRATE_BOM_BACKEND", "gobom")
+	root := t.TempDir()
+	app := writeApp(t, []byte(mixedXML))
+	lib := filepath.Join(root, "LibraryRoot")
+	if err := os.MkdirAll(filepath.Join(lib, "LaunchDaemons"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(lib, "LaunchDaemons", "org.example.plist"), []byte("plist"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	paths := filepath.Join(root, "myapp.paths")
+	if err := os.WriteFile(paths, []byte("/opt/myapp/bin\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(t.TempDir(), "assembled.pkg")
+	if err := Build(BuildConfig{
+		Sources: []Source{
+			{Kind: SourceApp, Src: app, Dest: "/Applications"},
+			{Kind: SourceInputDir, Src: lib, Dest: "/Library"},
+			{Kind: SourceFile, Src: paths, Dest: "/private/etc/paths.d/myapp"},
+		},
+		OutputPath: out, Identifier: "org.example.Sample", Version: "2.3.4", NoXattrs: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info := readXARMember(t, data, "PackageInfo")
+	if !bytes.Contains(info, []byte(`install-location="/"`)) || !bytes.Contains(info, []byte(`path="./Applications/TestApp.app"`)) {
+		t.Fatalf("PackageInfo:\n%s", info)
+	}
+	bom, err := gobom.ReadBOM(writeTemp(t, readXARMember(t, data, "Bom")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bom[0].Path != "." || bom[0].Mode != 0 {
+		t.Fatalf("BOM root must have mode 0: %+v", bom[0])
+	}
+	var pathsBOM []string
+	for _, e := range bom {
+		pathsBOM = append(pathsBOM, e.Path)
+	}
+	joined := strings.Join(pathsBOM, " ")
+	for _, want := range []string{"./Applications/TestApp.app", "./Library/LaunchDaemons/org.example.plist", "./private/etc/paths.d/myapp"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("BOM missing %s: %s", want, joined)
+		}
+	}
+}
+
+func writeTemp(t *testing.T, data []byte) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "Bom")
+	if err := os.WriteFile(path, data, 0644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}

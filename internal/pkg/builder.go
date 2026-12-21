@@ -13,15 +13,16 @@ import (
 	"github.com/virtualpeter/gobom"
 )
 
-// BuildConfig contains configuration for building a package. Set exactly
-// one of InputDir, App and BinaryFile.
+// BuildConfig contains configuration for building a package. Set Sources,
+// or exactly one of InputDir, App and BinaryFile.
 type BuildConfig struct {
-	InputDir        string // Directory whose contents are installed, like pkgbuild --root
-	App             string // Bundle installed by name, like pkgbuild --component
-	BinaryFile      string // Single regular file
-	BinaryPath      string // Install path for BinaryFile relative to InstallLocation
-	ScriptsDir      string // Optional pkgbuild --scripts directory
-	NoXattrs        bool   // Omit AppleDouble sidecars
+	Sources         []Source // Repeatable payload inputs; dest is an absolute install path
+	InputDir        string   // Directory whose contents are installed, like pkgbuild --root
+	App             string   // Bundle installed by name, like pkgbuild --component
+	BinaryFile      string   // Single regular file
+	BinaryPath      string   // Install path for BinaryFile relative to InstallLocation
+	ScriptsDir      string   // Optional pkgbuild --scripts directory
+	NoXattrs        bool     // Omit AppleDouble sidecars
 	OutputPath      string
 	Identifier      string
 	Version         string
@@ -107,14 +108,9 @@ func Build(config BuildConfig) error {
 }
 
 func build(config BuildConfig, stats *BuildStats) error {
-	inputs := 0
-	for _, input := range []string{config.InputDir, config.App, config.BinaryFile} {
-		if input != "" {
-			inputs++
-		}
-	}
-	if inputs != 1 {
-		return fmt.Errorf("specify exactly one of InputDir, App or BinaryFile")
+	sources, compat, err := configSources(config)
+	if err != nil {
+		return err
 	}
 	pbzx, minOS, err := resolveCompression(config)
 	if err != nil {
@@ -125,13 +121,21 @@ func build(config BuildConfig, stats *BuildStats) error {
 	}
 
 	var m *manifest
-	switch {
-	case config.BinaryFile != "":
-		m, err = scanBinary(config.BinaryFile, config.BinaryPath)
-	case config.App != "":
-		m, err = scanBundle(config.App)
-	default:
-		m, err = scanDirectory(config.InputDir, true)
+	if compat {
+		switch sources[0].Kind {
+		case SourceBinary:
+			m, err = scanBinary(sources[0].Src, config.BinaryPath)
+		case SourceApp:
+			m, err = scanBundle(sources[0].Src)
+		default:
+			m, err = scanDirectory(sources[0].Src, true)
+		}
+	} else {
+		if config.BinaryPath != "" {
+			return fmt.Errorf("BinaryPath applies only to a single bare binary source")
+		}
+		config.InstallLocation = "/"
+		m, err = scanAssembled(sources)
 	}
 	if err != nil {
 		return fmt.Errorf("failed to read package contents: %w", err)
@@ -148,8 +152,12 @@ func build(config BuildConfig, stats *BuildStats) error {
 	if m.component {
 		// pkgbuild --component records only the named bundle, not the
 		// helpers, plug-ins and frameworks inside it.
+		app := config.App
+		if app == "" {
+			app = sources[0].Src
+		}
 		bundles = slices.DeleteFunc(bundles, func(b Bundle) bool {
-			return b.Path != "./"+filepath.Base(filepath.Clean(config.App))
+			return b.Path != "./"+filepath.Base(filepath.Clean(app))
 		})
 	}
 
@@ -203,7 +211,7 @@ func build(config BuildConfig, stats *BuildStats) error {
 		if err := generateWithMkBOM(mkbom, pkgRoot, bomPath); err != nil {
 			return fmt.Errorf("failed to create BOM: %w", err)
 		}
-		if m.component {
+		if m.zeroRoot() {
 			if err := gobom.ClearRootMode(bomPath); err != nil {
 				return fmt.Errorf("failed to create BOM: %w", err)
 			}
@@ -318,6 +326,35 @@ func setMode(path string, mode os.FileMode) error {
 		}
 	}
 	return nil
+}
+
+func configSources(config BuildConfig) ([]Source, bool, error) {
+	legacy := 0
+	for _, input := range []string{config.InputDir, config.App, config.BinaryFile} {
+		if input != "" {
+			legacy++
+		}
+	}
+	if len(config.Sources) > 0 && legacy > 0 {
+		return nil, false, fmt.Errorf("set Sources or InputDir, App or BinaryFile, not both")
+	}
+	if len(config.Sources) > 0 {
+		if assembledSources(config.Sources) {
+			return config.Sources, false, nil
+		}
+		return config.Sources, true, nil
+	}
+	if legacy != 1 {
+		return nil, false, fmt.Errorf("specify exactly one of InputDir, App or BinaryFile")
+	}
+	switch {
+	case config.BinaryFile != "":
+		return []Source{{Kind: SourceBinary, Src: config.BinaryFile}}, true, nil
+	case config.App != "":
+		return []Source{{Kind: SourceApp, Src: config.App}}, true, nil
+	default:
+		return []Source{{Kind: SourceInputDir, Src: config.InputDir}}, true, nil
+	}
 }
 
 func copyFile(src, dst string, mode os.FileMode, mtime time.Time) error {
