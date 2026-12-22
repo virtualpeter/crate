@@ -33,6 +33,8 @@ type BuildConfig struct {
 	Compression  string
 	MinOSVersion string // Recorded as PackageInfo's minimumSystemVersion
 	Rules        Rules  // Install behaviour recorded in PackageInfo
+	Owner        string // Default payload owner; empty is root:wheel
+	Metadata     []MetaRule
 	// Stats, if set, is filled in by a successful Build.
 	Stats *BuildStats
 }
@@ -140,6 +142,9 @@ func build(config BuildConfig, stats *BuildStats) error {
 	if err != nil {
 		return fmt.Errorf("failed to read package contents: %w", err)
 	}
+	if err := m.applyMetadata(config, sources); err != nil {
+		return fmt.Errorf("failed to apply metadata: %w", err)
+	}
 	if !config.NoXattrs {
 		if err := m.attachSidecars(); err != nil {
 			return fmt.Errorf("failed to read extended attributes: %w", err)
@@ -169,7 +174,7 @@ func build(config BuildConfig, stats *BuildStats) error {
 		// mkbom on the source tree does not emit AppleDouble records.
 		mkbom = ""
 	}
-	backend, backendType, err := GetXARBackend()
+	backend, _, err := GetXARBackend()
 	if err != nil {
 		return fmt.Errorf("failed to get XAR backend: %w", err)
 	}
@@ -211,6 +216,9 @@ func build(config BuildConfig, stats *BuildStats) error {
 		if err := generateWithMkBOM(mkbom, pkgRoot, bomPath); err != nil {
 			return fmt.Errorf("failed to create BOM: %w", err)
 		}
+		if err := gobom.SetOwners(bomPath, m.owners()); err != nil {
+			return fmt.Errorf("failed to create BOM: %w", err)
+		}
 		if names := m.preservedPaths(); len(names) > 0 {
 			if err := gobom.ClearModes(bomPath, names); err != nil {
 				return fmt.Errorf("failed to create BOM: %w", err)
@@ -240,7 +248,6 @@ func build(config BuildConfig, stats *BuildStats) error {
 		return nil
 	}
 
-	fmt.Printf("Using XAR backend: %s\n", backendType)
 	if s, ok := backend.(scriptsStreamer); ok {
 		err = s.StreamScripts(config.OutputPath, payload, bomPath, infoPath, scriptsPath)
 	} else if s, ok := backend.(payloadStreamer); ok && scriptsPath == "" {

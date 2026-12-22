@@ -48,6 +48,26 @@ func TestPackageArchive(t *testing.T) {
 	}
 }
 
+func TestEntryOwners(t *testing.T) {
+	entries := []Entry{
+		{Name: ".", Mode: syscall.S_IFDIR | 0755, UID: 0, GID: 80},
+		{Name: "./file", Mode: syscall.S_IFREG | 0644, Size: 1, UID: 0, GID: 20},
+	}
+	var buf bytes.Buffer
+	if _, err := WritePackageArchive(&buf, entries, func(int) (io.ReadCloser, error) {
+		return io.NopCloser(strings.NewReader("x")), nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(buf.Bytes()[24:36]); got != "000000000120" {
+		t.Fatalf("root owner %q, want 0/80", got)
+	}
+	rest := buf.Bytes()[76+2:]
+	if got := string(rest[24:36]); got != "000000000024" {
+		t.Fatalf("file owner %q, want 0/20", got)
+	}
+}
+
 func TestLinksAndModes(t *testing.T) {
 	must := func(err error) {
 		t.Helper()
@@ -113,6 +133,8 @@ func TestHeaderLimits(t *testing.T) {
 		"identity":           func(e *record) { e.object.id++ },
 		"link count":         func(e *record) { e.object.links++ },
 		"mode":               func(e *record) { e.mode = 1 << 18 },
+		"uid":                func(e *record) { e.uid = 1 << 18 },
+		"gid":                func(e *record) { e.gid = 1 << 18 },
 		"8 GiB":              func(e *record) { e.size++ },
 		"negative size":      func(e *record) { e.size = -1 },
 		"time":               func(e *record) { e.mtime++ },

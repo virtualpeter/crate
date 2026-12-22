@@ -4,9 +4,10 @@ A pure Go library for writing the portable ASCII (`odc`, magic `070707`)
 CPIO stream inside a macOS Installer `Payload`. It runs on Linux and macOS
 without cgo, external Go modules or a system `cpio` command.
 
-**Only package trusted inputs.** The archive records every entry as
-`root:wheel` (UID/GID `0/0`) and preserves setuid, setgid and sticky bits.
-A setuid executable can become setuid-root when installed.
+**Only package trusted inputs.** `CreatePackageArchive` records every entry
+as `root:wheel` (UID/GID `0/0`). `WritePackageArchive` writes each entry's
+`UID` and `GID`; the zero value is `root:wheel`. Modes keep setuid, setgid
+and sticky bits. A setuid executable can become setuid-root when installed.
 
 ## Write a payload
 

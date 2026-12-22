@@ -22,21 +22,25 @@ import (
 // node is one payload entry. Only metadata is held in memory; file contents
 // are streamed from source when the payload is written.
 type node struct {
-	name     string      // "." or "./a/b"
-	source   string      // host path; empty for a synthetic directory
-	mode     os.FileMode // Go mode, for materialising the tree
-	unix     uint32      // st_mode including the file type bits
-	mtime    time.Time
-	size     int64 // lstat size
-	target   string
-	dev, ino uint64
-	nlink    uint32
-	group    int // 1-based hard-link group of a regular file, or 0
-	children int
-	sidecar  bool
-	data     []byte // AppleDouble bytes for a sidecar
-	owner    uint32 // owner's unix mode, for the BOM sidecar record
-	preserve bool   // BOM mode 0: Installer must not chmod, chown, or apply xattrs
+	name      string      // "." or "./a/b"
+	source    string      // host path; empty for a synthetic directory
+	mode      os.FileMode // Go mode, for materialising the tree
+	unix      uint32      // st_mode including the file type bits
+	mtime     time.Time
+	size      int64 // lstat size
+	target    string
+	dev, ino  uint64
+	nlink     uint32
+	group     int // 1-based hard-link group of a regular file, or 0
+	children  int
+	sidecar   bool
+	data      []byte // AppleDouble bytes for a sidecar
+	owner     uint32 // owner's unix mode, for the BOM sidecar record
+	preserve  bool   // BOM mode 0: Installer must not chmod, chown, or apply xattrs
+	uid, gid  uint32
+	src       int // source index, or -1 for a generated directory
+	xattrs    map[string][]byte
+	xattrsSet bool
 }
 
 // manifest describes the payload tree in archive order: a directory
@@ -250,12 +254,13 @@ func scanAssembled(sources []Source) (*manifest, error) {
 		return nil, err
 	}
 	byName := make(map[string]node)
-	for _, s := range resolved {
+	for i, s := range resolved {
 		part, err := scanSourceAt(s)
 		if err != nil {
 			return nil, err
 		}
 		for _, n := range part.nodes {
+			n.src = i
 			if err := mergeNode(byName, n); err != nil {
 				return nil, err
 			}
@@ -436,7 +441,7 @@ func regroupNodeLinks(nodes []node) {
 }
 
 func syntheticDir(name string, mode os.FileMode, unix uint32, mtime time.Time) node {
-	return node{name: name, mode: mode, unix: unix, mtime: mtime}
+	return node{name: name, mode: mode, unix: unix, mtime: mtime, src: -1}
 }
 
 func (m *manifest) finish() *manifest {
@@ -531,9 +536,10 @@ func (m *manifest) writePayload(out io.Writer, checksums bool) error {
 func (m *manifest) writePayloadAs(out io.Writer, checksums, usePbzx bool) error {
 	entries := make([]c1p0.Entry, len(m.nodes))
 	for i, n := range m.nodes {
-		entries[i] = c1p0.Entry{Name: n.name, Mode: n.unix, MTime: n.mtime.Unix(), Target: n.target}
+		entries[i] = c1p0.Entry{Name: n.name, Mode: n.unix, MTime: n.mtime.Unix(), Target: n.target, UID: n.uid, GID: n.gid}
 		if n.sidecar {
 			entries[i].Size, entries[i].NLink, entries[i].Sidecar = n.size, n.nlink, true
+			entries[i].UID, entries[i].GID = 0, 0
 			if n.group != 0 {
 				entries[i].Inode = uint64(n.group)
 			}
@@ -619,13 +625,14 @@ func (s *sourceFile) Close() error {
 }
 
 // bomEntries describes the tree for gobom after writePayload has recorded
-// the checksums. Owners are root:wheel. A component's root has mode 0, so
-// Installer leaves the install location's permissions alone.
+// the checksums. Unset owners are root:wheel. A component's root has mode 0,
+// so Installer leaves the install location's permissions alone.
 func (m *manifest) bomEntries() ([]gobom.Entry, error) {
 	entries := make([]gobom.Entry, len(m.nodes))
 	for i, n := range m.nodes {
 		e := gobom.Entry{BOMEntry: gobom.BOMEntry{
 			Path: n.name, Mode: uint16(n.unix), ModTime: uint32(n.mtime.Unix()), LinkName: n.target,
+			UID: n.uid, GID: n.gid,
 		}}
 		switch {
 		case n.sidecar:
@@ -647,9 +654,26 @@ func (m *manifest) bomEntries() ([]gobom.Entry, error) {
 	for i := range entries {
 		if m.nodes[i].preserve || m.zeroRoot() && i == 0 {
 			entries[i].Mode = 0
+			entries[i].UID, entries[i].GID = 0, 0
 		}
 	}
 	return entries, nil
+}
+
+// owners lists the payload and BOM owner of every non-sidecar entry.
+func (m *manifest) owners() map[string]gobom.Owner {
+	out := make(map[string]gobom.Owner, len(m.nodes))
+	for i, n := range m.nodes {
+		if n.sidecar {
+			continue
+		}
+		owner := gobom.Owner{UID: n.uid, GID: n.gid}
+		if n.preserve || m.zeroRoot() && i == 0 {
+			owner = gobom.Owner{}
+		}
+		out[n.name] = owner
+	}
+	return out
 }
 
 // preservedPaths lists directories whose BOM mode is 0 so Installer leaves

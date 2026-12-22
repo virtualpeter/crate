@@ -57,6 +57,39 @@ func TestPackageBOM(t *testing.T) {
 	}
 }
 
+func TestSetOwners(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "file"), []byte("x"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "Bom")
+	if err := WritePackageBOM(root, path); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetOwners(path, map[string]Owner{"./file": {UID: 0, GID: 80}}); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := ReadBOM(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		switch e.Path {
+		case "./file":
+			if e.UID != 0 || e.GID != 80 {
+				t.Errorf("./file owner %d/%d, want 0/80", e.UID, e.GID)
+			}
+		default:
+			if e.UID != 0 || e.GID != 0 {
+				t.Errorf("%s owner %d/%d, want 0/0", e.Path, e.UID, e.GID)
+			}
+		}
+	}
+	if err := SetOwners(path, map[string]Owner{"./missing": {}}); err == nil {
+		t.Fatal("missing path accepted")
+	}
+}
+
 func TestReadBOM(t *testing.T) {
 	tmpDir := t.TempDir()
 	inputDir := filepath.Join(tmpDir, "input")

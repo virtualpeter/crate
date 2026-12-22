@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/virtualpeter/gobom"
 )
 
 func readXARMember(t *testing.T, pkgPath, name string) []byte {
@@ -320,6 +322,111 @@ func TestAssembledAndWrite(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, "org.example.Sample-2.5.0.pkg")); err == nil {
 		t.Fatal("--write built a package")
 	}
+}
+
+func TestOwnerAndMetadata(t *testing.T) {
+	t.Setenv("CRATE_XAR_BACKEND", "xardoz")
+	t.Setenv("CRATE_BOM_BACKEND", "gobom")
+	dir := t.TempDir()
+	app := filepath.Join(dir, "Sample.app")
+	if err := os.MkdirAll(filepath.Join(app, "Contents", "MacOS"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	plist := `<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>org.example.Sample</string>` +
+		`<key>CFBundleShortVersionString</key><string>2.5</string></dict></plist>`
+	if err := os.WriteFile(filepath.Join(app, "Contents", "Info.plist"), []byte(plist), 0600); err != nil {
+		t.Fatal(err)
+	}
+	exe := filepath.Join(app, "Contents", "MacOS", "Sample")
+	if err := os.WriteFile(exe, []byte("#!/bin/sh\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	out := filepath.Join(dir, "admin.pkg")
+	if err := BuildCommand([]string{"--app", "/Applications==" + app, "--id", "org.example.Sample", "--owner", "root:admin", "--output", out, "--no-xattrs"}); err != nil {
+		t.Fatal(err)
+	}
+	bom, err := gobom.ReadBOM(writeBOM(t, readXARMember(t, out, "Bom")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range bom {
+		switch e.Path {
+		case ".", "./Applications":
+			if e.Mode != 0 || e.UID != 0 || e.GID != 0 {
+				t.Errorf("%s preserved mode=%o owner=%d/%d", e.Path, e.Mode, e.UID, e.GID)
+			}
+		default:
+			if e.UID != 0 || e.GID != 80 {
+				t.Errorf("%s owner %d/%d, want 0/80", e.Path, e.UID, e.GID)
+			}
+		}
+	}
+
+	manifest := filepath.Join(dir, "crate.json")
+	cfg := `{
+		"org.example.Sample": {
+			"app": {
+				"src": "Sample.app",
+				"dest": "/Applications",
+				"owner": "root:admin",
+				"file-mode": "644",
+				"dir-mode": "755"
+			},
+			"metadata": [
+				{"path": "/Applications/Sample.app/Contents/MacOS/Sample", "mode": "755", "owner": "root:wheel"}
+			],
+			"no-xattrs": true,
+			"output": "meta.pkg"
+		}
+	}`
+	if err := os.WriteFile(manifest, []byte(cfg), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := BuildCommand([]string{"--config", manifest}); err != nil {
+		t.Fatal(err)
+	}
+	bom, err = gobom.ReadBOM(writeBOM(t, readXARMember(t, filepath.Join(dir, "meta.pkg"), "Bom")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]gobom.BOMEntry{}
+	for _, e := range bom {
+		got[e.Path] = e
+	}
+	if e := got["./Applications/Sample.app"]; e.Mode != 0o40755 || e.GID != 80 {
+		t.Errorf("app dir mode=%o owner=%d/%d", e.Mode, e.UID, e.GID)
+	}
+	if e := got["./Applications/Sample.app/Contents/Info.plist"]; e.Mode != 0o100644 || e.GID != 80 {
+		t.Errorf("plist mode=%o owner=%d/%d", e.Mode, e.UID, e.GID)
+	}
+	if e := got["./Applications/Sample.app/Contents/MacOS/Sample"]; e.Mode != 0o100755 || e.GID != 0 {
+		t.Errorf("executable mode=%o owner=%d/%d", e.Mode, e.UID, e.GID)
+	}
+
+	written := filepath.Join(dir, "written.json")
+	if err := BuildCommand([]string{"--config", manifest, "--write=" + written}); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(written)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"file-mode": "644"`) || !strings.Contains(string(data), `"path": "/Applications/Sample.app/Contents/MacOS/Sample"`) {
+		t.Fatalf("written config lost metadata:\n%s", data)
+	}
+	if err := BuildCommand([]string{"--app", app, "--owner", "nobody:wheel", "--id", "org.example.Sample", "--output", filepath.Join(dir, "bad.pkg")}); err == nil {
+		t.Fatal("accepted unknown owner")
+	}
+}
+
+func writeBOM(t *testing.T, data []byte) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "Bom")
+	if err := os.WriteFile(path, data, 0644); err != nil {
+		t.Fatal(err)
+	}
+	return path
 }
 
 func TestStatsFormatting(t *testing.T) {

@@ -18,10 +18,18 @@ const (
 // Source is one payload input. Dest is an absolute install path, or empty
 // to use the kind's default on an assembled build. A single source with an
 // empty Dest is a compat build and keeps today's payload layout.
+// Owner, Mode, FileMode, DirMode and Xattrs apply to every entry the source
+// contributes, unless a metadata path rule overrides them.
 type Source struct {
-	Kind string
-	Src  string
-	Dest string
+	Kind      string
+	Src       string
+	Dest      string
+	Owner     string
+	Mode      string
+	FileMode  string
+	DirMode   string
+	Xattrs    map[string]string
+	XattrsSet bool
 }
 
 // ParseSourceArg splits dest==src. --file requires dest; the other kinds

@@ -109,9 +109,10 @@ ACLs and resource forks are not. Devices, FIFOs and sockets are rejected
 during the walk.
 
 **Check the source modes before packaging.** Crate preserves permissions,
-including setuid, setgid and sticky bits, even for single binaries. It sets
-UID and GID to zero in the payload and BOM. A setuid executable can therefore
-be installed as setuid-root. Only package trusted trees.
+including setuid, setgid and sticky bits, even for single binaries, unless
+JSON metadata overrides the mode. The default UID and GID are zero in the
+payload and BOM. A setuid executable can therefore be installed as
+setuid-root. Only package trusted trees.
 
 ## XAR header, TOC and heap
 
@@ -279,7 +280,8 @@ Bytes         6   6   6    6   6   6     6    6    11        6       11
   separators. Directories precede their children. Include empty files.
 - `mode` includes the Unix file type and **all** permission bits, e.g.
   `041777` for a sticky directory and `106750` for a setuid/setgid
-  executable. UID/GID are `0/0` (root:wheel) and `rdev` is zero.
+  executable. UID/GID default to `0/0` (root:wheel) and `rdev` is zero.
+  `--owner` and JSON metadata can set other numeric owners.
 - Assign synthetic `(dev, ino)` pairs in traversal order. Crate puts the
   low 18 bits of the first path's ordinal in `ino` and the next 18 in
   `dev`. Do not truncate host inode numbers; unrelated files could collide.
@@ -320,9 +322,10 @@ The same AppleDouble rules apply inside `Scripts`.
 ## Bom: paths, ownership and checksums
 
 Use the same paths, types, modes, sizes and intended ownership as the
-payload. Crate normalizes package ownership to `0/0` without changing
-the input files. This is Crate's policy for these packages, not a rule
-that every macOS package must have the same owner.
+payload. The default owner is `0/0` without changing the input files.
+`--owner` and JSON metadata can set other owners. Preserved directories
+stay mode `0` and owner `0/0`. This is Crate's policy for these packages,
+not a rule that every macOS package must have the same owner.
 
 - With the Go backend, Crate passes the manifest and the checksums recorded
   while writing `Payload` to [gobom.WriteEntries](../gobom/catalog.go).
@@ -331,6 +334,7 @@ that every macOS package must have the same owner.
 - With the macOS backend, [mkbom](../internal/pkg/bom.go) runs on the
   materialised copy. [NormalizePackageOwners](../gobom/bom_reader.go)
   clears only the UID and GID at offsets 6–13 of each `Paths` metadata block.
+  [SetOwners](../gobom/bom_reader.go) then writes the manifest owners.
   Round-tripping through `lsbom` text and `mkbom -i` loses the hard-link
   index, shared metadata and timestamps. Use `/usr/bin/lsbom` for comparison.
 - Standalone `gobom.Generate` retains source owners. Comparing it with

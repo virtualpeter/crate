@@ -20,6 +20,12 @@ func splitXattrNames(buf []byte) []string {
 // readNodeAttrs collects host attributes and any AppleDouble sidecar already
 // stored beside the owner. Host values win when both are present.
 func readNodeAttrs(n node) (map[string][]byte, error) {
+	if n.xattrsSet {
+		if len(n.xattrs) == 0 {
+			return nil, nil
+		}
+		return cloneAttrs(n.xattrs), nil
+	}
 	attrs := make(map[string][]byte)
 	if n.source != "" {
 		names, err := listXattr(n.source)

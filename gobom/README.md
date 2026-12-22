@@ -15,6 +15,7 @@ payload, so each file is read only once. Siblings may be listed in any order;
 `WriteEntries` sorts them and produces the same bytes as scanning the
 equivalent directory. For a fresh native `mkbom` file,
 `NormalizePackageOwners` updates just the UID/GID fields in place.
+`SetOwners` writes the UID and GID of named paths after that.
 `ClearRootMode` sets the root entry's mode to zero, as `pkgbuild --component`
 does, so Installer leaves the install location's permissions unchanged.
 `ClearModes` does the same for any named paths.

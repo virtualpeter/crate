@@ -155,6 +155,89 @@ func ClearModes(path string, names []string) error {
 	return os.WriteFile(path, b.data, 0644)
 }
 
+// Owner is a BOM uid and gid pair.
+type Owner struct {
+	UID, GID uint32
+}
+
+// SetOwners writes the UID and GID of each named path. Paths use the same
+// "." and "./" names as ClearModes. A missing path is an error.
+func SetOwners(path string, owners map[string]Owner) error {
+	if len(owners) == 0 {
+		return nil
+	}
+	b, err := openBOM(path)
+	if err != nil {
+		return err
+	}
+	type record struct {
+		id, parent uint32
+		name       string
+		meta       []byte
+	}
+	var records []record
+	word := binary.BigEndian.Uint32
+	err = b.walkPaths(func(value, key, meta []byte) error {
+		name, _, _ := strings.Cut(string(key[4:]), "\x00")
+		records = append(records, record{id: word(value), parent: word(key), name: name, meta: meta})
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	byID := make(map[uint32]*record, len(records))
+	for i := range records {
+		byID[records[i].id] = &records[i]
+	}
+	full := make(map[uint32]string, len(records))
+	var resolve func(r *record, seen int) (string, error)
+	resolve = func(r *record, seen int) (string, error) {
+		if path, ok := full[r.id]; ok {
+			return path, nil
+		}
+		if seen > len(records) {
+			return "", fmt.Errorf("cycle in BOM Paths at entry %d", r.id)
+		}
+		path := r.name
+		if parent := byID[r.parent]; r.parent != 0 && parent != nil {
+			parentPath, err := resolve(parent, seen+1)
+			if err != nil {
+				return "", err
+			}
+			path = parentPath + "/" + r.name
+		}
+		if path != "." && !strings.HasPrefix(path, "./") {
+			path = "./" + path
+		}
+		full[r.id] = path
+		return path, nil
+	}
+	want := make(map[string]Owner, len(owners))
+	for name, owner := range owners {
+		want[name] = owner
+	}
+	for i := range records {
+		path, err := resolve(&records[i], 0)
+		if err != nil {
+			return err
+		}
+		if owner, ok := want[path]; ok {
+			binary.BigEndian.PutUint32(records[i].meta[6:], owner.UID)
+			binary.BigEndian.PutUint32(records[i].meta[10:], owner.GID)
+			delete(want, path)
+		}
+	}
+	if len(want) != 0 {
+		missing := make([]string, 0, len(want))
+		for name := range want {
+			missing = append(missing, name)
+		}
+		slices.Sort(missing)
+		return fmt.Errorf("%s: BOM has no entry for %s", path, strings.Join(missing, ", "))
+	}
+	return os.WriteFile(path, b.data, 0644)
+}
+
 // ReadBOM reads a BOM file and returns its entries, including 64-bit sizes.
 func ReadBOM(bomPath string) ([]BOMEntry, error) {
 	b, err := openBOM(bomPath)

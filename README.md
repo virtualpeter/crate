@@ -70,6 +70,7 @@ Install behaviour, recorded in PackageInfo. The defaults match `pkgbuild`:
 - `--postinstall-action`: `none` (default), `logout`, `restart` or `shutdown`. Installer asks for it after installing.
 - `--auth`: `root` (default) or `none`, for packages that install without an administrator password.
 - `--overwrite-permissions`: Replace the permissions of files and directories already on disk with the payload's (default `true`).
+- `--owner`: Default payload owner as `user:group`. The default is `root:wheel`. Names `root`, `wheel`, `admin` and `staff` are built in; numbers are also accepted.
 
 Bundle rules for the top-level bundles in the payload, the settings `pkgbuild --component-plist` takes:
 
@@ -106,20 +107,42 @@ the memory line shows the Go runtime's total instead.
 
 `--config` reads packages nested under their ids. `crate build --config crate.json`
 builds every package. `--id` builds only that package, and other flags then
-override its settings. Source keys take a string or an array of strings.
-Relative source, `scripts` and `output` paths are resolved from the manifest's
-directory. A `dest==src` value resolves only the host `src` side. An omitted
-`output` becomes `{id}-{version}.pkg` beside the manifest. Keys beginning with
-`$` are ignored, so `$comment` can hold notes. The package id is the object
-key; a nested `"id"` is rejected.
+override its settings. Source keys take a string, an object, or an array of
+those. Relative source, `scripts` and `output` paths are resolved from the
+manifest's directory. A `dest==src` value resolves only the host `src` side.
+An omitted `output` becomes `{id}-{version}.pkg` beside the manifest. Keys
+beginning with `$` are ignored, so `$comment` can hold notes. The package id
+is the object key; a nested `"id"` is rejected.
+
+`"owner"` sets the package default owner, the same as `--owner`. A source
+object can set `src`, optional `dest`, and metadata for every entry that
+source contributes: `owner`, `mode`, `file-mode`, `dir-mode` and `xattrs`.
+`mode` is for a single file. A tree uses `file-mode` and `dir-mode`. `xattrs`
+replaces the host attributes; `{}` strips them.
+
+`"metadata"` is a list of path rules. `path` is an absolute install path. A
+path ending in `/` matches that directory and everything under it. Any other
+path is an exact match. The most specific rule wins for each field: an exact
+path, then the longest directory prefix, then the source object, then the
+package owner, then `root:wheel`. Generated ancestor directories stay mode
+`0` and owner `0/0`, and a rule that names one of them is an error.
 
 ```json
 {
   "$comment": "crate build --config crate.json",
   "com.example.myapp": {
-    "app": "/Applications==build/MyApp.app",
+    "owner": "root:wheel",
+    "app": {
+      "src": "build/MyApp.app",
+      "dest": "/Applications",
+      "file-mode": "644",
+      "dir-mode": "755"
+    },
     "inputdir": ["/Library==packaging/Library"],
     "file": ["/private/etc/paths.d/myapp==packaging/myapp.paths"],
+    "metadata": [
+      {"path": "/Applications/MyApp.app/Contents/MacOS/MyApp", "mode": "755"}
+    ],
     "scripts": "packaging/scripts",
     "compression": "pbzx",
     "min-os-version": "14.0",
@@ -148,8 +171,9 @@ and modification times. Like `pkgbuild --root`, `--inputdir` leaves out
 payload are recorded with `pkgbuild`'s upgrade and identifier rules.
 
 **Check permissions before building.** Crate preserves source permissions,
-including setuid, setgid and sticky bits, but sets package ownership to
-`root:wheel`. A setuid executable can become setuid-root when installed.
+including setuid, setgid and sticky bits, unless a JSON mode override
+replaces them. The default package owner is `root:wheel`. A setuid
+executable can become setuid-root when installed.
 
 ### Examples
 
@@ -239,7 +263,7 @@ crate build --help
 
 crate builds macOS `.pkg` files by creating the standard package structure:
 
-1. **Payload**: portable ASCII (`odc`) CPIO with root:wheel ownership, compressed with gzip or, with `--compression pbzx`, pbzx. Extended attributes travel as `._` AppleDouble sidecars.
+1. **Payload**: portable ASCII (`odc`) CPIO with `root:wheel` ownership by default, compressed with gzip or, with `--compression pbzx`, pbzx. Extended attributes travel as `._` AppleDouble sidecars.
 2. **Bom**: file paths, modes, ownership, sizes and POSIX `cksum` checksums, including sidecar records.
 3. **PackageInfo**: package identity, install location, bundle rules, entry count and estimated installed size, as `pkgbuild` writes them. `--scripts` adds `preinstall` and `postinstall` entries.
 4. **Scripts**: optional gzip odc CPIO of the `--scripts` directory, stored uncompressed in the XAR like `Payload`.
@@ -356,8 +380,8 @@ go run . build --inputdir ./testdata --output test.pkg --id com.example.test
 - **Signing**: Packages are unsigned. Distribution signing (`productsign`) and notarization are separate steps.
 - **Install Scripts**: `--scripts` archives the directory and records `preinstall` and `postinstall`. Bundle-specific component-plist scripts are not supported.
 - **Distribution Packages**: Crate builds component packages only. A nested `--config` writes one `.pkg` per id; it does not wrap them in a product archive.
-- **Options**: No `--filter`, `--ownership` or `--nopayload`. Bundle rules are flags rather than a `--component-plist`, and apply to every top-level bundle; per-bundle scripts and `BundlePreviousNames` are not supported. Compression is gzip or pbzx; Crate has no other formats such as LZFSE.
-- **Metadata**: Ownership is always `root:wheel`. ACLs are not packaged. Extended attributes and resource forks are stored as AppleDouble sidecars unless `--no-xattrs` is set. Linux builds can read `user.*` attributes only.
+- **Options**: No `--filter` or `--nopayload`. Bundle rules are flags rather than a `--component-plist`, and apply to every top-level bundle; per-bundle scripts and `BundlePreviousNames` are not supported. Compression is gzip or pbzx; Crate has no other formats such as LZFSE.
+- **Metadata**: The default owner is `root:wheel`. `--owner` and JSON `owner`, source objects and `metadata` rules can change owner, mode and xattrs. ACLs are not packaged. Extended attributes and resource forks are stored as AppleDouble sidecars unless `--no-xattrs` is set. Linux builds can read `user.*` attributes only.
 - **Installation**: The tests read and extract packages without installing them. Check first installs and upgrades on a disposable Mac or VM.
 
 ## Testing Generated Packages

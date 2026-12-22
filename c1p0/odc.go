@@ -35,6 +35,8 @@ type Entry struct {
 	// Sidecar marks a ._ AppleDouble entry. It does not increment the
 	// parent directory's link count, matching pkgbuild.
 	Sidecar bool
+	// UID and GID are the archive owner. The zero value is root:wheel.
+	UID, GID uint32
 }
 
 // CreatePackageArchive writes the portable ASCII (odc) variant read by macOS
@@ -59,11 +61,12 @@ func CreatePackageArchive(root string, out io.Writer) (int, int64, error) {
 	return len(entries), size, nil
 }
 
-// WritePackageArchive writes entries as an odc archive with root:wheel
-// ownership and returns the padded uncompressed length. For each regular
-// file, open(i) supplies exactly entries[i].Size bytes; reading fewer or more
-// is an error, as is an error from Close. Like pkgbuild, the full contents
-// are repeated at every name of a hard-linked file.
+// WritePackageArchive writes entries as an odc archive and returns the
+// padded uncompressed length. UID and GID come from each entry; the zero
+// value is root:wheel. For each regular file, open(i) supplies exactly
+// entries[i].Size bytes; reading fewer or more is an error, as is an error
+// from Close. Like pkgbuild, the full contents are repeated at every name
+// of a hard-linked file.
 func WritePackageArchive(out io.Writer, entries []Entry, open func(i int) (io.ReadCloser, error)) (int64, error) {
 	records, err := identify(entries)
 	if err != nil {
@@ -105,6 +108,7 @@ type identity struct {
 type record struct {
 	name, target string
 	mode         uint32
+	uid, gid     uint32
 	mtime, size  int64
 	nlink        uint32
 	object       *identity
@@ -120,7 +124,7 @@ func identify(entries []Entry) ([]record, error) {
 	files := make(map[uint64]*identity)
 	records := make([]record, len(entries))
 	for i, e := range entries {
-		r := record{name: e.Name, mode: e.Mode, mtime: e.MTime, object: &identity{id: uint64(i), links: 1}}
+		r := record{name: e.Name, mode: e.Mode, uid: e.UID, gid: e.GID, mtime: e.MTime, object: &identity{id: uint64(i), links: 1}}
 		if i > 0 {
 			var parent *identity
 			if slash := strings.LastIndexByte(e.Name, '/'); slash > 0 {
@@ -231,12 +235,12 @@ func (w *archiveWriter) header(r record) error {
 	if nlink == 0 {
 		nlink = uint32(r.object.links)
 	}
-	if dev > short || r.mode > short || nlink == 0 || nlink > short ||
+	if dev > short || r.mode > short || r.uid > short || r.gid > short || nlink == 0 || nlink > short ||
 		len(r.name) >= short || r.mtime < 0 || r.mtime > long || r.size < 0 || r.size > long {
 		return fmt.Errorf("%s: value exceeds odc header limits", r.name)
 	}
 	_, err := fmt.Fprintf(w, "070707%06o%06o%06o%06o%06o%06o%06o%011o%06o%011o%s\x00",
-		dev, ino, r.mode, 0, 0, nlink, 0, r.mtime, len(r.name)+1, r.size, r.name)
+		dev, ino, r.mode, r.uid, r.gid, nlink, 0, r.mtime, len(r.name)+1, r.size, r.name)
 	return err
 }
 

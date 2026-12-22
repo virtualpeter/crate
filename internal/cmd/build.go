@@ -39,9 +39,11 @@ func (w *writeFlag) Set(v string) error {
 }
 
 type settings struct {
-	apps, dirs, bins, files                         []string
+	apps, dirs, bins, files                         []sourceItem
 	output, version, location, binaryPath, scripts  string
 	compression, minOS, postinstall, auth, bundleOW string
+	owner                                           string
+	metadata                                        []pkg.MetaRule
 	noXattrs, overwritePerms, relocatable           bool
 	versionChecked, strictID                        bool
 	set                                             map[string]bool
@@ -81,6 +83,7 @@ func BuildCommand(args []string) error {
 		postinstall     = fs.String("postinstall-action", "none", "Action after installation: none, logout, restart or shutdown")
 		auth            = fs.String("auth", "root", "Authorization Installer requires: root or none")
 		overwritePerms  = fs.Bool("overwrite-permissions", true, "Replace the permissions of existing files and directories with the payload's")
+		owner           = fs.String("owner", "root:wheel", "Default payload owner as user:group; names root, wheel, admin and staff, or numbers")
 		relocatable     = fs.Bool("relocatable", false, "Update top-level bundles where the user has moved them (BundleIsRelocatable)")
 		versionChecked  = fs.Bool("version-checked", true, "Skip a top-level bundle when a newer version is installed (BundleIsVersionChecked)")
 		bundleOverwrite = fs.String("bundle-overwrite", "upgrade", "Existing top-level bundles: upgrade (replace), update (overwrite, keep extra files) or none (BundleOverwriteAction)")
@@ -115,9 +118,10 @@ func BuildCommand(args []string) error {
 		return err
 	}
 	cli := defaultSettings()
-	cli.apps, cli.dirs, cli.bins, cli.files = slices.Clone(apps), slices.Clone(dirs), slices.Clone(bins), slices.Clone(files)
+	cli.apps, cli.dirs, cli.bins, cli.files = cliSources(apps), cliSources(dirs), cliSources(bins), cliSources(files)
 	cli.output, cli.version, cli.location, cli.binaryPath, cli.scripts = *output, *version, *installLocation, *binaryPath, *scripts
 	cli.compression, cli.minOS, cli.postinstall, cli.auth, cli.bundleOW = *compression, *minOSVersion, *postinstall, *auth, *bundleOverwrite
+	cli.owner = *owner
 	cli.noXattrs, cli.overwritePerms, cli.relocatable = *noXattrs, *overwritePerms, *relocatable
 	cli.versionChecked, cli.strictID = *versionChecked, *strictID
 	fs.Visit(func(f *flag.Flag) { cli.set[f.Name] = true })
@@ -205,6 +209,7 @@ func planJobs(configPath, identifier string, cli settings, packages []configPack
 		if overrides {
 			s = cli
 			s.apps, s.dirs, s.bins, s.files = slices.Clone(cli.apps), slices.Clone(cli.dirs), slices.Clone(cli.bins), slices.Clone(cli.files)
+			s.metadata = slices.Clone(cli.metadata)
 			s.set = cloneSet(cli.set)
 		}
 		resolved := resolvePackagePaths(configBase, p.values)
@@ -234,19 +239,32 @@ func rejectPackageFlags(cli settings) error {
 }
 
 func applyPackageSettings(s *settings, values map[string]any, overrides bool) error {
-	applyList := func(key string, dst *[]string) {
+	applySources := func(key string, dst *[]sourceItem) error {
 		if overrides && s.set[key] {
-			return
+			return nil
 		}
-		if value, ok := values[key]; ok {
-			*dst = stringListValue(value)
-			s.set[key] = true
+		value, ok := values[key]
+		if !ok {
+			return nil
+		}
+		items, err := sourceListValue(key, value)
+		if err != nil {
+			return err
+		}
+		*dst = items
+		s.set[key] = true
+		return nil
+	}
+	for _, pair := range []struct {
+		key string
+		dst *[]sourceItem
+	}{
+		{"app", &s.apps}, {"inputdir", &s.dirs}, {"binary", &s.bins}, {"file", &s.files},
+	} {
+		if err := applySources(pair.key, pair.dst); err != nil {
+			return err
 		}
 	}
-	applyList("app", &s.apps)
-	applyList("inputdir", &s.dirs)
-	applyList("binary", &s.bins)
-	applyList("file", &s.files)
 
 	applyString := func(key string, dst *string) error {
 		if overrides && s.set[key] {
@@ -271,10 +289,20 @@ func applyPackageSettings(s *settings, values map[string]any, overrides bool) er
 		{"output", &s.output}, {"version", &s.version}, {"location", &s.location},
 		{"binary-path", &s.binaryPath}, {"scripts", &s.scripts}, {"compression", &s.compression},
 		{"min-os-version", &s.minOS}, {"postinstall-action", &s.postinstall}, {"auth", &s.auth},
-		{"bundle-overwrite", &s.bundleOW},
+		{"bundle-overwrite", &s.bundleOW}, {"owner", &s.owner},
 	} {
 		if err := applyString(pair.key, pair.dst); err != nil {
 			return err
+		}
+	}
+	if !(overrides && s.set["metadata"]) {
+		if value, ok := values["metadata"]; ok {
+			rules, err := metadataValue(value)
+			if err != nil {
+				return err
+			}
+			s.metadata = rules
+			s.set["metadata"] = true
 		}
 	}
 	applyBool := func(key string, dst *bool) error {
@@ -319,7 +347,7 @@ func resolveCLIID(identifier string, s settings) (string, error) {
 		return identifier, nil
 	}
 	if len(s.apps) == 1 && sourceCount(s) >= 1 {
-		src, err := pkg.ParseSourceArg(pkg.SourceApp, s.apps[0])
+		src, err := parseSourceItem(pkg.SourceApp, s.apps[0])
 		if err != nil {
 			return "", err
 		}
@@ -342,9 +370,12 @@ func finishJob(id string, s settings, configBase string, writing bool) (job, err
 	if _, err := resolvedSources(s); err != nil {
 		return job{}, err
 	}
+	if _, _, err := pkg.ParseOwner(s.owner); err != nil {
+		return job{}, err
+	}
 	version := s.version
 	if !s.set["version"] && len(s.apps) == 1 {
-		src, err := pkg.ParseSourceArg(pkg.SourceApp, s.apps[0])
+		src, err := parseSourceItem(pkg.SourceApp, s.apps[0])
 		if err != nil {
 			return job{}, err
 		}
@@ -382,11 +413,39 @@ func sourceCount(s settings) int {
 	return len(s.apps) + len(s.dirs) + len(s.bins) + len(s.files)
 }
 
+func cliSources(args []string) []sourceItem {
+	out := make([]sourceItem, len(args))
+	for i, arg := range args {
+		out[i] = sourceItem{arg: arg}
+	}
+	return out
+}
+
+func parseSourceItem(kind string, item sourceItem) (pkg.Source, error) {
+	var src pkg.Source
+	var err error
+	if item.object {
+		if item.dest == "" {
+			src, err = pkg.ParseSourceArg(kind, item.src)
+		} else {
+			src, err = pkg.ParseSourceArg(kind, item.dest+"=="+item.src)
+		}
+	} else {
+		src, err = pkg.ParseSourceArg(kind, item.arg)
+	}
+	if err != nil {
+		return pkg.Source{}, err
+	}
+	src.Owner, src.Mode, src.FileMode, src.DirMode = item.owner, item.mode, item.fileMode, item.dirMode
+	src.Xattrs, src.XattrsSet = item.xattrs, item.xattrsSet
+	return src, nil
+}
+
 func resolvedSources(s settings) ([]pkg.Source, error) {
 	var sources []pkg.Source
-	add := func(kind string, args []string) error {
-		for _, arg := range args {
-			src, err := pkg.ParseSourceArg(kind, arg)
+	add := func(kind string, items []sourceItem) error {
+		for _, item := range items {
+			src, err := parseSourceItem(kind, item)
 			if err != nil {
 				return err
 			}
@@ -435,6 +494,8 @@ func buildJob(j job) error {
 		Compression:  s.compression,
 		MinOSVersion: s.minOS,
 		OutputPath:   j.output,
+		Owner:        s.owner,
+		Metadata:     s.metadata,
 		Rules: pkg.Rules{
 			PostInstallAction:  s.postinstall,
 			Auth:               s.auth,
@@ -527,17 +588,42 @@ func safeOutputName(id, version string) error {
 
 func cliWriteValues(id string, cli settings) map[string]any {
 	values := make(map[string]any)
-	putList := func(key string, list []string) {
-		if len(list) == 1 {
-			values[key] = list[0]
-		} else if len(list) > 1 {
-			values[key] = slices.Clone(list)
+	putSources := func(key string, list []sourceItem) {
+		if len(list) == 0 {
+			return
 		}
+		written := make([]any, len(list))
+		objects := false
+		for i, item := range list {
+			if item.object || item.hasMeta() {
+				objects = true
+				written[i] = sourceWriteValue(item)
+			} else {
+				written[i] = item.spec()
+			}
+		}
+		if !objects {
+			if len(list) == 1 {
+				values[key] = list[0].spec()
+				return
+			}
+			strs := make([]string, len(list))
+			for i, item := range list {
+				strs[i] = item.spec()
+			}
+			values[key] = strs
+			return
+		}
+		if len(list) == 1 {
+			values[key] = written[0]
+			return
+		}
+		values[key] = written
 	}
-	putList("app", cli.apps)
-	putList("inputdir", cli.dirs)
-	putList("binary", cli.bins)
-	putList("file", cli.files)
+	putSources("app", cli.apps)
+	putSources("inputdir", cli.dirs)
+	putSources("binary", cli.bins)
+	putSources("file", cli.files)
 	put := func(key, value string) {
 		if cli.set[key] {
 			values[key] = value
@@ -553,6 +639,10 @@ func cliWriteValues(id string, cli settings) map[string]any {
 	put("postinstall-action", cli.postinstall)
 	put("auth", cli.auth)
 	put("bundle-overwrite", cli.bundleOW)
+	put("owner", cli.owner)
+	if cli.set["metadata"] && len(cli.metadata) > 0 {
+		values["metadata"] = cli.metadata
+	}
 	putBool := func(key string, value bool) {
 		if cli.set[key] {
 			values[key] = value
@@ -580,6 +670,39 @@ func mergedWriteValues(raw map[string]any, cli settings, overrides bool) map[str
 		values[key] = value
 	}
 	return values
+}
+
+func sourceWriteValue(item sourceItem) map[string]any {
+	obj := map[string]any{"src": item.src}
+	if item.src == "" {
+		obj["src"] = item.spec()
+		if dest, src, ok := strings.Cut(item.spec(), "=="); ok {
+			obj["dest"], obj["src"] = dest, src
+		}
+	}
+	if item.dest != "" {
+		obj["dest"] = item.dest
+	}
+	if item.owner != "" {
+		obj["owner"] = item.owner
+	}
+	if item.mode != "" {
+		obj["mode"] = item.mode
+	}
+	if item.fileMode != "" {
+		obj["file-mode"] = item.fileMode
+	}
+	if item.dirMode != "" {
+		obj["dir-mode"] = item.dirMode
+	}
+	if item.xattrsSet {
+		attrs := make(map[string]any, len(item.xattrs))
+		for name, value := range item.xattrs {
+			attrs[name] = value
+		}
+		obj["xattrs"] = attrs
+	}
+	return obj
 }
 
 func cloneSet(set map[string]bool) map[string]bool {
