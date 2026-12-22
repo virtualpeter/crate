@@ -27,6 +27,8 @@ func main() {
 		fmt.Fprintf(os.Stderr, "Usage: %s [OPTIONS] COMMAND [ARGS...]\n\n", name)
 		fmt.Fprintf(os.Stderr, "Commands:\n")
 		fmt.Fprintf(os.Stderr, "  build    Build a macOS .pkg installer file\n")
+		fmt.Fprintf(os.Stderr, "  ls       List files in a disk image\n")
+		fmt.Fprintf(os.Stderr, "  extract  Extract a path from a disk image\n")
 		fmt.Fprintf(os.Stderr, "\nOptions:\n")
 		flag.PrintDefaults()
 		fmt.Fprintf(os.Stderr, "\nExamples:\n")
@@ -58,6 +60,16 @@ func main() {
 	switch command {
 	case "build":
 		if err := cmd.BuildCommand(args); err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			os.Exit(1)
+		}
+	case "ls":
+		if err := cmd.ListCommand(args); err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			os.Exit(1)
+		}
+	case "extract":
+		if err := cmd.ExtractCommand(args); err != nil {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 			os.Exit(1)
 		}

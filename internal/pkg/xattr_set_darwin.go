@@ -7,6 +7,11 @@ import (
 	"unsafe"
 )
 
+// SetXattr writes a native extended attribute without following symlinks.
+func SetXattr(path, name string, value []byte) error {
+	return setXattrForTest(path, name, value)
+}
+
 func setXattrForTest(path, name string, value []byte) error {
 	p, err := syscall.BytePtrFromString(path)
 	if err != nil {

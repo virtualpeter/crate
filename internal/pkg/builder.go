@@ -142,6 +142,9 @@ func build(config BuildConfig, stats *BuildStats) error {
 	if err != nil {
 		return fmt.Errorf("failed to read package contents: %w", err)
 	}
+	if m.dmgs != nil {
+		defer m.dmgs.close()
+	}
 	if err := m.applyMetadata(config, sources); err != nil {
 		return fmt.Errorf("failed to apply metadata: %w", err)
 	}

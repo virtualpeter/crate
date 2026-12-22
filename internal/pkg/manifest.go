@@ -41,6 +41,8 @@ type node struct {
 	src       int // source index, or -1 for a generated directory
 	xattrs    map[string][]byte
 	xattrsSet bool
+	image     string // DMG path when the node comes from a disk image
+	inner     string // path inside the image volume
 }
 
 // manifest describes the payload tree in archive order: a directory
@@ -53,6 +55,7 @@ type manifest struct {
 	firsts    map[int]int    // hard-link group to the index of its first name
 	sums      []uint32       // POSIX cksum of each regular file's first name
 	summed    []bool
+	dmgs      *dmgCache
 }
 
 func (m *manifest) zeroRoot() bool {
@@ -100,6 +103,14 @@ func statNode(name, source string, info os.FileInfo) (node, error) {
 // walk adds src and everything below it as prefix. WalkDir visits names in
 // lexical order and reports each entry's lstat information once.
 func (m *manifest) walk(src, prefix string, filter bool) error {
+	if resolved, err := resolveAppSourceIfApp(src); err != nil {
+		return err
+	} else {
+		src = resolved
+	}
+	if image, inner, ok := SplitDMG(src); ok {
+		return m.walkDMG(image, inner, prefix, filter)
+	}
 	groups := make(map[inode]int)
 	for _, n := range m.nodes {
 		if n.group != 0 {
@@ -150,8 +161,12 @@ func (m *manifest) walk(src, prefix string, filter bool) error {
 // scanDirectory describes a directory installed in place, like pkgbuild
 // --root. With filter, pkgbuild's default exclusions are skipped.
 func scanDirectory(src string, filter bool) (*manifest, error) {
-	m := &manifest{}
-	if err := m.walk(filepath.Clean(src), ".", filter); err != nil {
+	m := &manifest{dmgs: newDMGCache()}
+	clean := src
+	if _, _, ok := SplitDMG(src); !ok {
+		clean = filepath.Clean(src)
+	}
+	if err := m.walk(clean, ".", filter); err != nil {
 		return nil, err
 	}
 	return m.finish(), nil
@@ -161,12 +176,28 @@ func scanDirectory(src string, filter bool) (*manifest, error) {
 // --component. The synthetic root takes the parent directory's mode and
 // time. Bundles are not filtered.
 func scanBundle(bundle string) (*manifest, error) {
+	resolved, err := resolveAppSource(bundle)
+	if err != nil {
+		return nil, err
+	}
+	bundle = resolved
+	m := &manifest{component: true, dmgs: newDMGCache()}
+	if image, _, ok := SplitDMG(bundle); ok {
+		st, err := os.Stat(image)
+		if err != nil {
+			return nil, err
+		}
+		m.add(syntheticDir(".", os.ModeDir|0755, syscall.S_IFDIR|0755, st.ModTime()))
+		if err := m.walk(bundle, "./"+dmgBase(bundle), false); err != nil {
+			return nil, err
+		}
+		return m.finish(), nil
+	}
 	bundle = filepath.Clean(bundle)
 	parent, err := os.Stat(filepath.Dir(bundle))
 	if err != nil {
 		return nil, err
 	}
-	m := &manifest{component: true}
 	m.add(syntheticDir(".", parent.Mode(), uint32(parent.Sys().(*syscall.Stat_t).Mode), parent.ModTime()))
 	if err := m.walk(bundle, "./"+filepath.Base(bundle), false); err != nil {
 		return nil, err
@@ -241,8 +272,16 @@ func scanFile(src, rel string) (*manifest, error) {
 }
 
 func scanBundleAt(bundle, payload string) (*manifest, error) {
-	m := &manifest{}
-	if err := m.walk(filepath.Clean(bundle), payload, false); err != nil {
+	resolved, err := resolveAppSource(bundle)
+	if err != nil {
+		return nil, err
+	}
+	m := &manifest{dmgs: newDMGCache()}
+	clean := resolved
+	if _, _, ok := SplitDMG(resolved); !ok {
+		clean = filepath.Clean(resolved)
+	}
+	if err := m.walk(clean, payload, false); err != nil {
 		return nil, err
 	}
 	return m.finish(), nil
@@ -258,6 +297,9 @@ func scanAssembled(sources []Source) (*manifest, error) {
 		part, err := scanSourceAt(s)
 		if err != nil {
 			return nil, err
+		}
+		if part.dmgs != nil {
+			part.dmgs.close()
 		}
 		for _, n := range part.nodes {
 			n.src = i
@@ -287,7 +329,7 @@ func scanAssembled(sources []Source) (*manifest, error) {
 		}
 	}
 	regroupNodeLinks(nodes)
-	m := &manifest{assembled: true}
+	m := &manifest{assembled: true, dmgs: newDMGCache()}
 	for _, n := range nodes {
 		m.add(n)
 	}
@@ -297,6 +339,9 @@ func scanAssembled(sources []Source) (*manifest, error) {
 func scanSourceAt(s Source) (*manifest, error) {
 	switch s.Kind {
 	case SourceApp:
+		if _, _, ok := SplitDMG(s.Src); ok {
+			return scanBundleAt(s.Src, payloadName(s.Dest))
+		}
 		info, err := os.Stat(s.Src)
 		if err != nil {
 			return nil, err
@@ -579,6 +624,22 @@ func (m *manifest) open(i, owner int, sum bool) (io.ReadCloser, error) {
 	if n.sidecar {
 		return io.NopCloser(bytes.NewReader(n.data)), nil
 	}
+	if n.image != "" {
+		if m.dmgs != nil {
+			if err := m.dmgs.unchanged(n.image); err != nil {
+				return nil, err
+			}
+		}
+		data, err := readDMGNode(m, *n)
+		if err != nil {
+			return nil, err
+		}
+		r := &dmgFile{data: data, m: m, n: n, owner: owner}
+		if sum {
+			r.sum = new(gobom.Cksum)
+		}
+		return r, nil
+	}
 	f, err := os.OpenFile(n.source, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		return nil, err
@@ -614,6 +675,50 @@ func (s *sourceFile) Read(p []byte) (int, error) {
 		s.sum.Write(p[:n])
 	}
 	return n, err
+}
+
+type dmgFile struct {
+	data  []byte
+	off   int
+	m     *manifest
+	n     *node
+	owner int
+	sum   *gobom.Cksum
+}
+
+func readDMGNode(m *manifest, n node) ([]byte, error) {
+	if m.dmgs != nil {
+		vol, err := m.dmgs.volume(n.image)
+		if err != nil {
+			return nil, err
+		}
+		return vol.ReadFile(n.inner)
+	}
+	return readDMGFile(n)
+}
+
+func (s *dmgFile) Read(p []byte) (int, error) {
+	if s.off >= len(s.data) {
+		return 0, io.EOF
+	}
+	n := copy(p, s.data[s.off:])
+	s.off += n
+	if s.sum != nil {
+		s.sum.Write(p[:n])
+	}
+	return n, nil
+}
+
+func (s *dmgFile) Close() error {
+	if s.m.dmgs != nil {
+		if err := s.m.dmgs.unchanged(s.n.image); err != nil {
+			return err
+		}
+	}
+	if s.sum != nil {
+		s.m.sums[s.owner], s.m.summed[s.owner] = s.sum.Sum32(), true
+	}
+	return nil
 }
 
 func (s *sourceFile) Close() error {
@@ -725,6 +830,22 @@ func (m *manifest) stage(dst string) error {
 				return err
 			}
 		default:
+			if n.image != "" {
+				data, err := readDMGNode(m, n)
+				if err != nil {
+					return err
+				}
+				if err := os.WriteFile(dest, data, 0600); err != nil {
+					return err
+				}
+				if err := setMode(dest, n.mode); err != nil {
+					return err
+				}
+				if err := os.Chtimes(dest, n.mtime, n.mtime); err != nil {
+					return err
+				}
+				continue
+			}
 			if err := copyFile(n.source, dest, n.mode, n.mtime); err != nil {
 				return err
 			}
@@ -764,16 +885,29 @@ func (m *manifest) bundles() ([]Bundle, error) {
 			continue
 		}
 		for _, sub := range []string{"Contents", "Resources", ""} {
-			plist := filepath.Join(n.source, sub, "Info.plist")
-			if info, err := os.Stat(plist); err != nil || !info.Mode().IsRegular() {
-				continue
+			var info BundleInfo
+			var err error
+			real := ""
+			if n.image != "" {
+				plist := pathJoinVol(n.inner, sub, "Info.plist")
+				data, readErr := readDMGNode(m, node{image: n.image, inner: plist})
+				if readErr != nil {
+					continue
+				}
+				info, err = parseInfoPlistBytes(plist, data)
+				real = n.image + ":" + plist
+			} else {
+				plist := filepath.Join(n.source, sub, "Info.plist")
+				if st, statErr := os.Stat(plist); statErr != nil || !st.Mode().IsRegular() {
+					continue
+				}
+				real, err = filepath.EvalSymlinks(plist)
+				if err != nil || seen[real] {
+					continue
+				}
+				info, err = readInfoPlist(plist)
 			}
-			real, err := filepath.EvalSymlinks(plist)
-			if err != nil || seen[real] {
-				continue
-			}
-			info, err := readInfoPlist(plist)
-			if err != nil || info.Identifier == "" {
+			if err != nil || info.Identifier == "" || seen[real] {
 				continue
 			}
 			seen[real] = true

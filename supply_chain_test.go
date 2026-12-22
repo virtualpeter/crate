@@ -7,7 +7,7 @@ package main_test
 // path. These tests pin down the properties that make that class of attack
 // visible in this repository:
 //
-//   - Library modules (c1p0, gobom, pbzx, xardoz) import only the standard
+//   - Library modules (c1p0, gobom, koly, pbzx, xardoz) import only the standard
 //     library packages listed below. Adding an import is a deliberate,
 //     reviewed change to this file.
 //   - Library modules have no dependencies (no require/replace in go.mod)
@@ -15,7 +15,7 @@ package main_test
 //   - Library code contains no cgo, no unsafe, no assembly, no init()
 //     functions, and no //go:linkname, //go:generate or //go:embed
 //     directives, so nothing runs or links in that is not plain Go source.
-//   - The main module depends only on the standard library and the four
+//   - The main module depends only on the standard library and the five
 //     sibling modules, and uses unsafe only in the listed syscall shims.
 //   - Every file in the repository is UTF-8 text with no NUL bytes and no
 //     invisible bidirectional or zero-width characters ("Trojan Source"),
@@ -46,6 +46,10 @@ var libraryImports = map[string][]string{
 		"github.com/virtualpeter/gobom"},
 	"pbzx": {"encoding/binary", "fmt", "hash/crc32", "io", "math/bits",
 		"runtime", "sync"},
+	"koly": {"bytes", "compress/bzip2", "compress/zlib", "encoding/base64",
+		"encoding/binary", "encoding/xml", "fmt", "hash/crc32", "hash/crc64",
+		"io", "math/bits", "os", "path", "path/filepath", "sort", "strings",
+		"sync", "time", "unicode/utf16"},
 	"xardoz": {"bytes", "compress/zlib", "crypto/sha1", "encoding/binary",
 		"errors", "fmt", "hash", "hash/adler32", "io", "math", "os",
 		"path/filepath", "time"},
@@ -56,6 +60,7 @@ var libraryImports = map[string][]string{
 var siblingModules = []string{
 	"github.com/virtualpeter/c1p0",
 	"github.com/virtualpeter/gobom",
+	"github.com/virtualpeter/koly",
 	"github.com/virtualpeter/pbzx",
 	"github.com/virtualpeter/xardoz",
 }

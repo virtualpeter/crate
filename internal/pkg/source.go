@@ -86,6 +86,13 @@ func resolveAssembled(sources []Source) ([]Source, error) {
 		if s.Src == "" {
 			return nil, fmt.Errorf("%s source is missing a path", s.Kind)
 		}
+		if s.Kind == SourceApp {
+			resolved, err := resolveAppSource(s.Src)
+			if err != nil {
+				return nil, err
+			}
+			s.Src = resolved
+		}
 		dest := s.Dest
 		if dest == "" {
 			switch s.Kind {
@@ -108,7 +115,7 @@ func resolveAssembled(sources []Source) ([]Source, error) {
 		switch s.Kind {
 		case SourceApp:
 			if !strings.HasSuffix(strings.TrimSuffix(cleaned, "/"), ".app") {
-				cleaned = path.Join(strings.TrimSuffix(cleaned, "/"), filepath.Base(s.Src))
+				cleaned = path.Join(strings.TrimSuffix(cleaned, "/"), dmgBase(s.Src))
 			} else {
 				cleaned = strings.TrimSuffix(cleaned, "/")
 			}

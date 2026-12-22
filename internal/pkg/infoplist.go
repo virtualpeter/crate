@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -23,6 +24,14 @@ type BundleInfo struct {
 
 // ParseInfoPlist reads Contents/Info.plist from an app bundle.
 func ParseInfoPlist(appPath string) (BundleInfo, error) {
+	if resolved, err := resolveAppSource(appPath); err != nil {
+		return BundleInfo{}, err
+	} else {
+		appPath = resolved
+	}
+	if image, inner, ok := SplitDMG(appPath); ok {
+		return parseDMGInfoPlist(image, inner)
+	}
 	info, err := readInfoPlist(filepath.Join(appPath, "Contents", "Info.plist"))
 	if errors.Is(err, os.ErrNotExist) {
 		return info, fmt.Errorf("Info.plist not found in %s (is this a valid .app bundle?)", appPath)
@@ -54,11 +63,39 @@ func PackageVersion(shortVersion string) string {
 	return fmt.Sprintf("%d.%d.%d", n[0], n[1], n[2])
 }
 
+func parseDMGInfoPlist(image, inner string) (BundleInfo, error) {
+	cache := newDMGCache()
+	defer cache.close()
+	vol, err := cache.volume(image)
+	if err != nil {
+		return BundleInfo{}, err
+	}
+	if inner == "" {
+		return BundleInfo{}, fmt.Errorf("%s: no app path", image)
+	}
+	plist := path.Join("/"+strings.TrimPrefix(inner, "/"), "Contents", "Info.plist")
+	data, err := vol.ReadFile(plist)
+	if err != nil {
+		return BundleInfo{}, fmt.Errorf("Info.plist not found in %s (is this a valid .app bundle?)", image+":"+inner)
+	}
+	return parseInfoPlistBytes(plist, data)
+}
+
 func readInfoPlist(path string) (BundleInfo, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return BundleInfo{}, err
 	}
+	return parseInfoPlistBytes(path, data)
+}
+
+// ParseInfoPlistBytes reads bundle metadata from Info.plist contents.
+func ParseInfoPlistBytes(data []byte) (BundleInfo, error) {
+	return parseInfoPlistBytes("Info.plist", data)
+}
+
+func parseInfoPlistBytes(path string, data []byte) (BundleInfo, error) {
+	var err error
 	var values map[string]string
 	if bytes.HasPrefix(data, []byte("bplist")) {
 		values, err = binaryPlistStrings(data)

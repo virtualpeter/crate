@@ -1,0 +1,241 @@
+package cmd
+
+import (
+	"fmt"
+	"os"
+	"path"
+	"path/filepath"
+	"runtime"
+	"strings"
+
+	"crate/internal/pkg"
+	"github.com/virtualpeter/koly"
+)
+
+func ListCommand(args []string) error {
+	if len(args) != 1 {
+		return fmt.Errorf("usage: crate ls Image.dmg[:path]")
+	}
+	image, inner, err := openDMGArg(args[0])
+	if err != nil {
+		return err
+	}
+	defer image.Close()
+	vol, err := image.Volume()
+	if err != nil {
+		return err
+	}
+	root := "/"
+	if inner != "" {
+		root = "/" + strings.TrimPrefix(inner, "/")
+	}
+	return listVolume(vol, root)
+}
+
+func ExtractCommand(args []string) error {
+	if len(args) < 1 || len(args) > 2 {
+		return fmt.Errorf("usage: crate extract Image.dmg[:path] [dest]")
+	}
+	image, inner, err := openDMGArg(args[0])
+	if err != nil {
+		return err
+	}
+	defer image.Close()
+	vol, err := image.Volume()
+	if err != nil {
+		return err
+	}
+	if inner == "" {
+		apps, err := vol.Apps()
+		if err != nil {
+			return err
+		}
+		switch len(apps) {
+		case 1:
+			inner = strings.TrimPrefix(apps[0], "/")
+		case 0:
+			return fmt.Errorf("%s: no .app bundle found", args[0])
+		default:
+			return fmt.Errorf("%s contains several apps: %s", args[0], strings.Join(apps, ", "))
+		}
+	}
+	dest := "."
+	if len(args) == 2 {
+		dest = args[1]
+	}
+	info, err := vol.Lstat("/" + inner)
+	if err != nil {
+		return err
+	}
+	if info.IsDir() && filepath.Base(dest) != info.Name {
+		if st, err := os.Stat(dest); err == nil && st.IsDir() {
+			dest = filepath.Join(dest, info.Name)
+		}
+	}
+	if err := vol.Extract("/"+inner, dest); err != nil {
+		return err
+	}
+	if err := restoreTimes(vol, "/"+inner, dest); err != nil {
+		return err
+	}
+	if runtime.GOOS == "darwin" {
+		return restoreNativeAttrs(vol, "/"+inner, dest)
+	}
+	return nil
+}
+
+func openDMGArg(arg string) (*koly.Image, string, error) {
+	imagePath, inner, ok := pkg.SplitDMG(arg)
+	if !ok {
+		if koly.IsImage(arg) {
+			imagePath, inner, ok = arg, "", true
+		}
+	}
+	if !ok {
+		return nil, "", fmt.Errorf("%s: not a disk image", arg)
+	}
+	img, err := koly.Open(imagePath)
+	return img, inner, err
+}
+
+func listVolume(vol *koly.Volume, root string) error {
+	var walk func(string) error
+	walk = func(p string) error {
+		info, err := vol.Lstat(p)
+		if err != nil {
+			return err
+		}
+		label := p
+		if strings.HasSuffix(info.Name, ".app") && info.IsDir() {
+			label += "  [app]"
+			if id, ver := appMeta(vol, p); id != "" {
+				label += " " + id
+				if ver != "" {
+					label += " " + ver
+				}
+			}
+		}
+		fmt.Println(label)
+		if !info.IsDir() {
+			return nil
+		}
+		entries, err := vol.ReadDir(p)
+		if err != nil {
+			return err
+		}
+		for _, e := range entries {
+			child := path.Join(p, e.Name)
+			if p == "/" {
+				child = "/" + e.Name
+			}
+			if err := walk(child); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return walk(root)
+}
+
+func appMeta(vol *koly.Volume, app string) (string, string) {
+	data, err := vol.ReadFile(path.Join(app, "Contents", "Info.plist"))
+	if err != nil {
+		return "", ""
+	}
+	info, err := pkg.ParseInfoPlistBytes(data)
+	if err != nil {
+		return "", ""
+	}
+	ver := info.ShortVersion
+	if ver == "" {
+		ver = info.Version
+	}
+	return info.Identifier, ver
+}
+
+func restoreTimes(vol *koly.Volume, root, dest string) error {
+	info, err := vol.Lstat(root)
+	if err != nil {
+		return err
+	}
+	if err := pkg.SetMtime(dest, info.ModTime, info.Mode&os.ModeSymlink != 0); err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return nil
+	}
+	return filepath.WalkDir(dest, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if p == dest {
+			return nil
+		}
+		if strings.HasPrefix(d.Name(), "._") {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		rel, err := filepath.Rel(dest, p)
+		if err != nil {
+			return err
+		}
+		st, err := vol.Lstat(path.Join(root, filepath.ToSlash(rel)))
+		if err != nil {
+			return err
+		}
+		return pkg.SetMtime(p, st.ModTime, st.Mode&os.ModeSymlink != 0)
+	})
+}
+
+func restoreNativeAttrs(vol *koly.Volume, root, dest string) error {
+	info, err := vol.Lstat(root)
+	if err != nil {
+		return err
+	}
+	target := dest
+	if err := applyHostAttrs(vol, root, target); err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return nil
+	}
+	return filepath.WalkDir(dest, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if strings.HasPrefix(d.Name(), "._") {
+			_ = os.Remove(p)
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		rel, err := filepath.Rel(dest, p)
+		if err != nil {
+			return err
+		}
+		volPath := root
+		if rel != "." {
+			volPath = path.Join(root, filepath.ToSlash(rel))
+		}
+		return applyHostAttrs(vol, volPath, p)
+	})
+}
+
+func applyHostAttrs(vol *koly.Volume, volPath, host string) error {
+	attrs, err := vol.Xattrs(volPath)
+	if err != nil {
+		return err
+	}
+	for name, val := range attrs {
+		if name == "com.apple.decmpfs" {
+			continue
+		}
+		if err := pkg.SetXattr(host, name, val); err != nil {
+			return err
+		}
+	}
+	return nil
+}

@@ -31,3 +31,12 @@ func setSymlinkTime(path string, mtime time.Time) error {
 	}
 	return nil
 }
+
+// SetMtime sets path's modification time. Symlinks are updated without
+// following the target.
+func SetMtime(path string, mtime time.Time, symlink bool) error {
+	if symlink {
+		return setSymlinkTime(path, mtime)
+	}
+	return os.Chtimes(path, mtime, mtime)
+}

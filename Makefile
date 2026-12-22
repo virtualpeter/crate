@@ -16,7 +16,7 @@ build-fast:
 	@echo "Build complete: $(BINARY_NAME)"
 
 # Dependent modules (using replace directives)
-DEPS := c1p0 gobom pbzx xardoz
+DEPS := c1p0 gobom koly pbzx xardoz
 
 # Ensure all dependent modules are up to date
 deps-tidy:

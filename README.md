@@ -3,6 +3,7 @@
 Crate builds unsigned macOS component packages (`.pkg`) on Linux and macOS.
 The Linux path is pure Go. On macOS, Crate can also use the system `xar` and
 `mkbom` commands. Apple's `pkgbuild` is only used as a reference in tests.
+A vendor `.dmg` can be listed, extracted, or packaged without mounting.
 
 ## Installation
 
@@ -32,6 +33,24 @@ GOOS=darwin GOARCH=amd64 go build -o crate-darwin-amd64
 
 ## Usage
 
+### Disk images
+
+`crate ls` and `crate extract` read a UDIF image in process. `--app` and JSON
+`src` values accept the same paths:
+
+```bash
+crate ls GoogleChrome.dmg
+crate extract GoogleChrome.dmg ./out
+crate extract "GoogleChrome.dmg:Google Chrome.app" "./Google Chrome.app"
+crate build --app GoogleChrome.dmg
+crate build --app "/Applications==GoogleChrome.dmg:Google Chrome.app"
+```
+
+A bare image is valid for `--app` only when the volume has exactly one `.app`.
+`--id` and `--version` still come from that app's `Info.plist`. Relative image
+paths in a JSON manifest resolve from the manifest directory. Encrypted images
+are refused.
+
 ### Build Command
 
 Create a macOS `.pkg` installer from directories, app bundles, binaries and files:
@@ -50,7 +69,7 @@ crate build --app /Applications==./MyApp.app --inputdir /Library==./Library --fi
 ### Options
 
 - `--inputdir`: Directory whose contents are installed. Repeatable. `dest==src` installs those contents at `dest`.
-- `--app`: macOS bundle, installed by name. Repeatable. `dest==src` uses `dest` as the parent directory, or as the full bundle path when `dest` ends in `.app`. A lone `--app` defaults the identifier and version to `CFBundleIdentifier` and `CFBundleShortVersionString`. XML and binary plists are both supported.
+- `--app`: macOS bundle, installed by name. Repeatable. `dest==src` uses `dest` as the parent directory, or as the full bundle path when `dest` ends in `.app`. A lone `--app` defaults the identifier and version to `CFBundleIdentifier` and `CFBundleShortVersionString`. XML and binary plists are both supported. The source may be a `.dmg`, or `Image.dmg:App.app` when the volume holds more than one app.
 - `--binary`: Single regular file. Repeatable. `dest==src` installs the file at `dest`; a trailing slash on `dest` keeps the source filename. Set executable permissions before packaging.
 - `--file`: Regular file or symlink as `dest==src`. Repeatable. A trailing slash on `dest` keeps the source filename.
 - `--binary-path`: Install path for a single bare `--binary` (relative to `--location`). Default: binary filename
@@ -102,6 +121,12 @@ Build statistics:
 Sizes use decimal units (kB, MB) and memory uses binary ones (MiB, GiB).
 Peak memory and CPU time come from `getrusage`; where that is unavailable
 the memory line shows the Go runtime's total instead.
+
+JSON `src` values use the same image syntax:
+
+```json
+"app": { "src": "GoogleChrome.dmg:Google Chrome.app", "dest": "/Applications" }
+```
 
 ### JSON manifest
 
@@ -283,10 +308,11 @@ byte layouts, a worked example and how to diagnose Installer read errors.
 
 ## Dependencies
 
-Crate uses four local Go modules: [c1p0](c1p0/README.md) for CPIO payloads,
-[gobom](gobom/README.md) for bills of materials, [pbzx](pbzx/README.md) for
-pbzx payload compression and [xardoz](xardoz/README.md) for XAR containers.
-Keep all four directories beside the root `go.mod`. These Go writers are
+Crate uses five local Go modules: [c1p0](c1p0/README.md) for CPIO payloads,
+[gobom](gobom/README.md) for bills of materials, [koly](koly/README.md) for
+UDIF, HFS+ and APFS disk images, [pbzx](pbzx/README.md) for pbzx payload
+compression and [xardoz](xardoz/README.md) for XAR containers.
+Keep all five directories beside the root `go.mod`. These Go writers are
 the default on every platform, so a Mac build uses the same code as Linux.
 To use Apple's `xar` and `mkbom` instead, select them explicitly:
 
@@ -320,10 +346,12 @@ crate/
 │   │   └── BACKENDS.md       # Backend selection documentation
 │   └── cmd/
 │       ├── build.go          # Build command handler
+│       ├── dmg.go            # List and extract disk images
 │       ├── stats.go          # End-of-build statistics
 │       └── manifest.go       # JSON build manifest (--config)
 ├── c1p0/                      # Installer-only odc CPIO writer
 ├── gobom/                     # Go BOM reader and writer
+├── koly/                      # UDIF, HFS+ and APFS reader
 ├── pbzx/                      # pbzx container and pure-Go LZMA2 encoder
 ├── compat_darwin_test.go      # Apple vs Crate integration tests
 ├── supply_chain_test.go       # Import allowlists and source hygiene policy
@@ -347,16 +375,16 @@ go build -o crate
 ### Run Tests
 
 ```bash
-make test               # all four modules; go test ./... alone skips nested modules
+make test               # all five modules; go test ./... alone skips nested modules
 make test-compat        # on macOS: Apple reference + four backend combinations
 make test-compat-linux  # also generate packages in an offline Linux container
 ```
 
 `go test .` at the root runs the supply-chain policy in
-`supply_chain_test.go`. It holds the library modules (c1p0, gobom, pbzx,
+`supply_chain_test.go`. It holds the library modules (c1p0, gobom, koly, pbzx,
 xardoz) to a fixed standard-library import allowlist with no dependencies,
 cgo, `unsafe`, assembly, `init` functions or `go:generate`/`go:embed`/`go:linkname`
-directives. It limits the main module to the standard library and those four
+directives. It limits the main module to the standard library and those five
 modules, with `unsafe` only in the xattr and symlink syscall files. It also
 requires every file in the repository to be UTF-8 text with no binary
 fixtures and no hidden bidirectional or zero-width characters. A new import

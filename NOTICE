@@ -2,7 +2,7 @@ Crate
 Copyright (c) 2025-2026 Peter Viertel
 Licensed under the MIT License; see LICENSE.
 
-The c1p0, gobom, pbzx and xardoz modules are also MIT-licensed; see the
+The c1p0, gobom, koly, pbzx and xardoz modules are also MIT-licensed; see the
 LICENSE file in each directory.
 
 The pbzx module's LZMA2 encoder follows the algorithms of the LZMA SDK

@@ -26,6 +26,9 @@ func readNodeAttrs(n node) (map[string][]byte, error) {
 		}
 		return cloneAttrs(n.xattrs), nil
 	}
+	if n.image != "" {
+		return dmgXattrs(n)
+	}
 	attrs := make(map[string][]byte)
 	if n.source != "" {
 		names, err := listXattr(n.source)

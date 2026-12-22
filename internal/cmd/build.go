@@ -509,7 +509,7 @@ func buildJob(j job) error {
 	if compat {
 		switch sources[0].Kind {
 		case pkg.SourceApp:
-			appAbs, err := directory(sources[0].Src, "--app")
+			appAbs, err := appSource(sources[0].Src)
 			if err != nil {
 				return err
 			}
@@ -550,7 +550,7 @@ func buildJob(j job) error {
 		config.InstallLocation = s.location
 	} else {
 		for i, src := range sources {
-			abs, err := filepath.Abs(src.Src)
+			abs, err := absSource(src.Src)
 			if err != nil {
 				return fmt.Errorf("invalid %s path: %w", src.Kind, err)
 			}
@@ -711,6 +711,34 @@ func cloneSet(set map[string]bool) map[string]bool {
 		out[key] = value
 	}
 	return out
+}
+
+func appSource(path string) (string, error) {
+	if image, inner, ok := pkg.SplitDMG(path); ok {
+		abs, err := filepath.Abs(image)
+		if err != nil {
+			return "", fmt.Errorf("invalid --app path: %w", err)
+		}
+		if inner == "" {
+			return abs, nil
+		}
+		return abs + ":" + inner, nil
+	}
+	return directory(path, "--app")
+}
+
+func absSource(path string) (string, error) {
+	if image, inner, ok := pkg.SplitDMG(path); ok {
+		abs, err := filepath.Abs(image)
+		if err != nil {
+			return "", err
+		}
+		if inner == "" {
+			return abs, nil
+		}
+		return abs + ":" + inner, nil
+	}
+	return filepath.Abs(path)
 }
 
 func directory(path, flag string) (string, error) {
