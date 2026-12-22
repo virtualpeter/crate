@@ -134,7 +134,10 @@ func xzUncompressed(in []byte) []byte {
 	}
 	lz = append(lz, 0)
 
-	hdrBody := []byte{0x00, 0x21, 0x01, 0x00}
+	hdrBody := []byte{0xc0}
+	hdrBody = appendUvarint(hdrBody, uint64(len(lz)))
+	hdrBody = appendUvarint(hdrBody, uint64(len(in)))
+	hdrBody = append(hdrBody, 0x21, 0x01, 0x00)
 	for (1+len(hdrBody)+4)%4 != 0 {
 		hdrBody = append(hdrBody, 0)
 	}

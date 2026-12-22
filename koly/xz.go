@@ -133,22 +133,21 @@ func decodeXZBlock(b []byte, check byte, checkSize int) (out []byte, rec xzRecor
 	nfilters := int(flags&3) + 1
 	p := 2
 	var compSize, uncompSize uint64
+	var n int
 	haveComp, haveUncomp := flags&0x40 != 0, flags&0x80 != 0
 	if haveComp {
-		compSize, n, err := readUvarint(hdr[p : hsize-4])
+		compSize, n, err = readUvarint(hdr[p : hsize-4])
 		if err != nil {
 			return nil, rec, 0, err
 		}
 		p += n
-		_ = compSize
 	}
 	if haveUncomp {
-		uncompSize, n, err := readUvarint(hdr[p : hsize-4])
+		uncompSize, n, err = readUvarint(hdr[p : hsize-4])
 		if err != nil {
 			return nil, rec, 0, err
 		}
 		p += n
-		_ = uncompSize
 	}
 	if nfilters != 1 {
 		return nil, rec, 0, fmt.Errorf("xz: %d filters, want LZMA2 only", nfilters)
@@ -161,7 +160,8 @@ func decodeXZBlock(b []byte, check byte, checkSize int) (out []byte, rec xzRecor
 	if id != 0x21 {
 		return nil, rec, 0, fmt.Errorf("xz: filter %#x is not LZMA2", id)
 	}
-	propsSize, n, err := readUvarint(hdr[p : hsize-4])
+	var propsSize uint64
+	propsSize, n, err = readUvarint(hdr[p : hsize-4])
 	if err != nil {
 		return nil, rec, 0, err
 	}
