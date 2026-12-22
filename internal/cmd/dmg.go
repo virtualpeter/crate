@@ -12,6 +12,18 @@ import (
 	"github.com/virtualpeter/koly"
 )
 
+func VersionCommand(args []string) error {
+	if len(args) != 1 {
+		return fmt.Errorf("usage: crate version Image.dmg[:App.app]")
+	}
+	ver, err := pkg.AppVersion(args[0])
+	if err != nil {
+		return err
+	}
+	fmt.Println(ver)
+	return nil
+}
+
 func ListCommand(args []string) error {
 	if len(args) != 1 {
 		return fmt.Errorf("usage: crate ls Image.dmg[:path]")

@@ -70,6 +70,14 @@ func TestParseInfoPlist(t *testing.T) {
 	}
 }
 
+func TestAppVersion(t *testing.T) {
+	app := writeApp(t, []byte(mixedXML))
+	got, err := AppVersion(app)
+	if err != nil || got != "2.3.4" {
+		t.Fatalf("got %q, %v", got, err)
+	}
+}
+
 func TestParseInfoPlistMissingInfo(t *testing.T) {
 	app := writeApp(t, []byte(`<plist version="1.0"><dict><key>CFBundleName</key><string>TestApp</string></dict></plist>`))
 	if _, err := ParseInfoPlist(app); err == nil || err.Error() != "CFBundleIdentifier not found in Info.plist" {

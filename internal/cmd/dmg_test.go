@@ -79,6 +79,37 @@ func TestDMGMultiAppError(t *testing.T) {
 	}
 }
 
+func TestDMGVersion(t *testing.T) {
+	dir := t.TempDir()
+	image := filepath.Join(dir, "Sample.dmg")
+	if err := os.WriteFile(image, koly.SampleImage("hfs"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	for _, src := range []string{image, image + ":Sample.app"} {
+		ver, err := pkg.AppVersion(src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ver != "1.2.3" {
+			t.Fatalf("%s: version=%q", src, ver)
+		}
+	}
+	if err := VersionCommand([]string{image}); err != nil {
+		t.Fatal(err)
+	}
+
+	multi := filepath.Join(dir, "multi.dmg")
+	if err := os.WriteFile(multi, koly.SampleMultiImage("apfs"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pkg.AppVersion(multi); err == nil || !strings.Contains(err.Error(), "several apps") {
+		t.Fatalf("multi: %v", err)
+	}
+	if ver, err := pkg.AppVersion(multi + ":Sample.app"); err != nil || ver != "1.2.3" {
+		t.Fatalf("inner: %q %v", ver, err)
+	}
+}
+
 func TestDMGJSONSource(t *testing.T) {
 	dir := t.TempDir()
 	image := filepath.Join(dir, "Sample.dmg")

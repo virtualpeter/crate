@@ -22,6 +22,23 @@ type BundleInfo struct {
 	Version      string // CFBundleVersion
 }
 
+// AppVersion returns CFBundleShortVersionString from an app bundle, or from
+// the sole top-level app in a disk image. CFBundleVersion is used when the
+// short version is missing.
+func AppVersion(appPath string) (string, error) {
+	info, err := ParseInfoPlist(appPath)
+	if err != nil {
+		return "", err
+	}
+	if info.ShortVersion != "" {
+		return info.ShortVersion, nil
+	}
+	if info.Version != "" {
+		return info.Version, nil
+	}
+	return "", fmt.Errorf("%s: CFBundleShortVersionString not found in Info.plist", appPath)
+}
+
 // ParseInfoPlist reads Contents/Info.plist from an app bundle.
 func ParseInfoPlist(appPath string) (BundleInfo, error) {
 	if resolved, err := resolveAppSource(appPath); err != nil {

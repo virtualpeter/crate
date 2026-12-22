@@ -35,16 +35,21 @@ GOOS=darwin GOARCH=amd64 go build -o crate-darwin-amd64
 
 ### Disk images
 
-`crate ls` and `crate extract` read a UDIF image in process. `--app` and JSON
-`src` values accept the same paths:
+`crate ls`, `crate extract` and `crate version` read a UDIF image in process.
+`--app` and JSON `src` values accept the same paths:
 
 ```bash
 crate ls GoogleChrome.dmg
+crate version GoogleChrome.dmg
 crate extract GoogleChrome.dmg ./out
 crate extract "GoogleChrome.dmg:Google Chrome.app" "./Google Chrome.app"
 crate build --app GoogleChrome.dmg
 crate build --app "/Applications==GoogleChrome.dmg:Google Chrome.app"
 ```
+
+`crate version` prints `CFBundleShortVersionString` from the app's
+`Info.plist`. A bare image is accepted when the volume has exactly one
+`.app`; otherwise name the app as `Image.dmg:App.app`.
 
 A bare image is valid for `--app` only when the volume has exactly one `.app`.
 `--id` and `--version` still come from that app's `Info.plist`. Relative image
@@ -346,7 +351,7 @@ crate/
 │   │   └── BACKENDS.md       # Backend selection documentation
 │   └── cmd/
 │       ├── build.go          # Build command handler
-│       ├── dmg.go            # List and extract disk images
+│       ├── dmg.go            # List, extract and version disk images
 │       ├── stats.go          # End-of-build statistics
 │       └── manifest.go       # JSON build manifest (--config)
 ├── c1p0/                      # Installer-only odc CPIO writer
