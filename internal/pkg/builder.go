@@ -211,8 +211,8 @@ func build(config BuildConfig, stats *BuildStats) error {
 		if err := generateWithMkBOM(mkbom, pkgRoot, bomPath); err != nil {
 			return fmt.Errorf("failed to create BOM: %w", err)
 		}
-		if m.zeroRoot() {
-			if err := gobom.ClearRootMode(bomPath); err != nil {
+		if names := m.preservedPaths(); len(names) > 0 {
+			if err := gobom.ClearModes(bomPath, names); err != nil {
 				return fmt.Errorf("failed to create BOM: %w", err)
 			}
 		}

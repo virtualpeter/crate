@@ -17,6 +17,7 @@ equivalent directory. For a fresh native `mkbom` file,
 `NormalizePackageOwners` updates just the UID/GID fields in place.
 `ClearRootMode` sets the root entry's mode to zero, as `pkgbuild --component`
 does, so Installer leaves the install location's permissions unchanged.
+`ClearModes` does the same for any named paths.
 See the [package format reference](../docs/PKG_FORMAT.md#bom-paths-ownership-and-checksums)
 for path ordering, checksum examples and validation with Apple's `lsbom`.
 

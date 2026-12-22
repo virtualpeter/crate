@@ -74,23 +74,83 @@ func NormalizePackageOwners(path string) error {
 // --component does for its synthetic root. Installer then leaves the
 // permissions of the install location itself unchanged.
 func ClearRootMode(path string) error {
+	return ClearModes(path, []string{"."})
+}
+
+// ClearModes sets the mode of each named path to zero. Installer then leaves
+// an existing directory's permissions and owner unchanged, as it does for a
+// component package's install location.
+func ClearModes(path string, names []string) error {
+	if len(names) == 0 {
+		return nil
+	}
 	b, err := openBOM(path)
 	if err != nil {
 		return err
 	}
-	found := false
-	err = b.walkPaths(func(_, key, meta []byte) error {
-		if name, _, _ := strings.Cut(string(key[4:]), "\x00"); binary.BigEndian.Uint32(key) == 0 && name == "." {
-			clear(meta[4:6])
-			found = true
-		}
+	type record struct {
+		id, parent uint32
+		name       string
+		meta       []byte
+	}
+	var records []record
+	word := binary.BigEndian.Uint32
+	err = b.walkPaths(func(value, key, meta []byte) error {
+		name, _, _ := strings.Cut(string(key[4:]), "\x00")
+		records = append(records, record{id: word(value), parent: word(key), name: name, meta: meta})
 		return nil
 	})
 	if err != nil {
 		return err
 	}
-	if !found {
-		return fmt.Errorf("%s: no root entry", path)
+	byID := make(map[uint32]*record, len(records))
+	for i := range records {
+		byID[records[i].id] = &records[i]
+	}
+	full := make(map[uint32]string, len(records))
+	var resolve func(r *record, seen int) (string, error)
+	resolve = func(r *record, seen int) (string, error) {
+		if path, ok := full[r.id]; ok {
+			return path, nil
+		}
+		if seen > len(records) {
+			return "", fmt.Errorf("cycle in BOM Paths at entry %d", r.id)
+		}
+		path := r.name
+		if parent := byID[r.parent]; r.parent != 0 && parent != nil {
+			parentPath, err := resolve(parent, seen+1)
+			if err != nil {
+				return "", err
+			}
+			path = parentPath + "/" + r.name
+		}
+		if path != "." && !strings.HasPrefix(path, "./") {
+			path = "./" + path
+		}
+		full[r.id] = path
+		return path, nil
+	}
+	want := make(map[string]bool, len(names))
+	for _, name := range names {
+		want[name] = true
+	}
+	for i := range records {
+		path, err := resolve(&records[i], 0)
+		if err != nil {
+			return err
+		}
+		if want[path] {
+			clear(records[i].meta[4:6])
+			delete(want, path)
+		}
+	}
+	if len(want) != 0 {
+		missing := make([]string, 0, len(want))
+		for name := range want {
+			missing = append(missing, name)
+		}
+		slices.Sort(missing)
+		return fmt.Errorf("%s: BOM has no entry for %s", path, strings.Join(missing, ", "))
 	}
 	return os.WriteFile(path, b.data, 0644)
 }

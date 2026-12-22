@@ -458,8 +458,12 @@ so Installer leaves the install location's own permissions alone.
 
 A package with more than one source, any `dest==src` value, or any `--file`
 sets `install-location` to `/` and writes absolute payload paths such as
-`./Applications/Sample.app` and `./private/etc/paths.d/sample`. The BOM root
-mode is `0` so Installer does not chmod `/`. Bundle rules then follow
+`./Applications/Sample.app` and `./private/etc/paths.d/sample`. The BOM mode
+of `/` and of every generated ancestor (`./Applications`, `./usr`,
+`./usr/local`, `./private/etc`, and the directory an `--inputdir` installs
+into) is `0`, and those directories carry no extended attributes. Installer
+then leaves an existing directory's permissions and owner alone. Directories
+and files from the source keep their modes. Bundle rules then follow
 `--inputdir`: every top-level bundle is recorded.
 
 ### Counters

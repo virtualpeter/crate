@@ -561,17 +561,18 @@ func TestBuildAssembled(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if bom[0].Path != "." || bom[0].Mode != 0 {
-		t.Fatalf("BOM root must have mode 0: %+v", bom[0])
-	}
-	var pathsBOM []string
+	modes := make(map[string]uint16, len(bom))
 	for _, e := range bom {
-		pathsBOM = append(pathsBOM, e.Path)
+		modes[e.Path] = e.Mode
 	}
-	joined := strings.Join(pathsBOM, " ")
-	for _, want := range []string{"./Applications/TestApp.app", "./Library/LaunchDaemons/org.example.plist", "./private/etc/paths.d/myapp"} {
-		if !strings.Contains(joined, want) {
-			t.Errorf("BOM missing %s: %s", want, joined)
+	for _, path := range []string{".", "./Applications", "./Library", "./private", "./private/etc", "./private/etc/paths.d"} {
+		if mode, ok := modes[path]; !ok || mode != 0 {
+			t.Errorf("%s BOM mode = %o, present %v; want 0", path, mode, ok)
+		}
+	}
+	for _, path := range []string{"./Applications/TestApp.app", "./Library/LaunchDaemons", "./private/etc/paths.d/myapp"} {
+		if modes[path] == 0 {
+			t.Errorf("%s must keep its source mode", path)
 		}
 	}
 }

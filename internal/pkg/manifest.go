@@ -36,6 +36,7 @@ type node struct {
 	sidecar  bool
 	data     []byte // AppleDouble bytes for a sidecar
 	owner    uint32 // owner's unix mode, for the BOM sidecar record
+	preserve bool   // BOM mode 0: Installer must not chmod, chown, or apply xattrs
 }
 
 // manifest describes the payload tree in archive order: a directory
@@ -276,6 +277,9 @@ func scanAssembled(sources []Source) (*manifest, error) {
 	for i, name := range names {
 		nodes[i] = byName[name]
 		nodes[i].children = 0
+		if nodes[i].mode.IsDir() && nodes[i].source == "" {
+			nodes[i].preserve = true
+		}
 	}
 	regroupNodeLinks(nodes)
 	m := &manifest{assembled: true}
@@ -310,7 +314,14 @@ func scanSourceAt(s Source) (*manifest, error) {
 		}
 		prefix := payloadName(s.Dest)
 		for i := range part.nodes {
+			root := part.nodes[i].name == "."
 			part.nodes[i].name = remapName(part.nodes[i].name, prefix)
+			if root {
+				// The destination is an existing directory the contents are
+				// placed in, like the payload root. Its own mode and xattrs
+				// must not be applied.
+				part.nodes[i].preserve = true
+			}
 		}
 		return part, nil
 	case SourceBinary:
@@ -633,10 +644,24 @@ func (m *manifest) bomEntries() ([]gobom.Entry, error) {
 		}
 		entries[i] = e
 	}
-	if m.zeroRoot() {
-		entries[0].Mode = 0
+	for i := range entries {
+		if m.nodes[i].preserve || m.zeroRoot() && i == 0 {
+			entries[i].Mode = 0
+		}
 	}
 	return entries, nil
+}
+
+// preservedPaths lists directories whose BOM mode is 0 so Installer leaves
+// an existing directory's permissions and owner alone.
+func (m *manifest) preservedPaths() []string {
+	var names []string
+	for i, n := range m.nodes {
+		if n.preserve || m.zeroRoot() && i == 0 {
+			names = append(names, n.name)
+		}
+	}
+	return names
 }
 
 // stage materialises the tree at dst for tools that need a real directory,

@@ -137,7 +137,10 @@ crate build --app ./MyApp.app --write=crate.json
 A single bare `--inputdir`, `--app` or `--binary` keeps the old payload layout
 and default `--location`. Any other combination, including `dest==src` or
 `--file`, installs at `/` and writes absolute payload paths such as
-`./Applications/MyApp.app`. Install scripts then see `$2` as `/`. Directory trees
+`./Applications/MyApp.app`. Generated ancestor directories, and the directory
+an `--inputdir` installs into, are recorded with BOM mode `0` and no extended
+attributes, the same way `/` is, so Installer does not change an existing
+system directory. Install scripts then see `$2` as `/`. Directory trees
 preserve symlink targets (including dangling links), regular-file hard links
 and modification times. Like `pkgbuild --root`, `--inputdir` leaves out
 `.svn` and `CVS` directories and `.DS_Store` files. It also leaves out `.git`
