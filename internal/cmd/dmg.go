@@ -24,6 +24,18 @@ func VersionCommand(args []string) error {
 	return nil
 }
 
+func VerifyCommand(args []string) error {
+	if len(args) != 1 {
+		return fmt.Errorf("usage: crate verify Image.dmg")
+	}
+	image, _, err := openDMGArg(args[0])
+	if err != nil {
+		return err
+	}
+	defer image.Close()
+	return image.Verify()
+}
+
 func ListCommand(args []string) error {
 	if len(args) != 1 {
 		return fmt.Errorf("usage: crate ls Image.dmg[:path]")

@@ -43,6 +43,7 @@ var (
 func decodeLZFSE(in []byte) ([]byte, error) {
 	var out []byte
 	p := 0
+	var prev *lzfseHeader
 	for {
 		if p+4 > len(in) {
 			return nil, fmt.Errorf("lzfse: truncated magic")
@@ -79,11 +80,12 @@ func decodeLZFSE(in []byte) ([]byte, error) {
 			out = append(out, block...)
 			p += pay
 		case 0x31787662, 0x32787662: // bvx1, bvx2
-			block, n, err := decodeLZFSEBlock(in[p:], magic == 0x32787662)
+			block, n, h, err := decodeLZFSEBlock(in, p, magic == 0x32787662, prev, out)
 			if err != nil {
 				return nil, err
 			}
 			out = append(out, block...)
+			prev = h
 			p += n
 		default:
 			return nil, fmt.Errorf("lzfse: bad magic %#x", magic)
@@ -104,18 +106,31 @@ type lzfseHeader struct {
 	headerSize             int
 }
 
-func decodeLZFSEBlock(in []byte, v2 bool) ([]byte, int, error) {
+func decodeLZFSEBlock(stream []byte, off int, v2 bool, prev *lzfseHeader, prevOut []byte) ([]byte, int, *lzfseHeader, error) {
+	if off < 0 || off > len(stream) {
+		return nil, 0, nil, fmt.Errorf("lzfse: truncated block")
+	}
+	in := stream[off:]
 	h, err := parseLZFSEHeader(in, v2)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, nil, err
+	}
+	if v2 && h.headerSize == 32 {
+		if prev == nil {
+			return nil, 0, nil, fmt.Errorf("lzfse: missing frequency tables")
+		}
+		h.lFreq = prev.lFreq
+		h.mFreq = prev.mFreq
+		h.dFreq = prev.dFreq
+		h.litFreq = prev.litFreq
 	}
 	need := h.headerSize + int(h.litBytes) + int(h.lmdBytes)
 	if need > len(in) {
-		return nil, 0, fmt.Errorf("lzfse: truncated block")
+		return nil, 0, nil, fmt.Errorf("lzfse: truncated block")
 	}
 	litDec := make([]int32, lzfseLitS)
 	if err := fseInitDecoder(lzfseLitS, lzfseLit, h.litFreq[:], litDec); err != nil {
-		return nil, 0, err
+		return nil, 0, nil, err
 	}
 	lDec := make([]fseValue, lzfseLSt)
 	mDec := make([]fseValue, lzfseMSt)
@@ -124,17 +139,19 @@ func decodeLZFSEBlock(in []byte, v2 bool) ([]byte, int, error) {
 	fseInitValue(lzfseMSt, lzfseMSym, h.mFreq[:], mExtra, mBase, mDec)
 	fseInitValue(lzfseDSt, lzfseDSym, h.dFreq[:], dExtra, dBase, dDec)
 
-	litPayload := in[h.headerSize : h.headerSize+int(h.litBytes)]
+	litEnd := off + h.headerSize + int(h.litBytes)
 	literals := make([]byte, h.literals)
-	if err := decodeLiterals(litPayload, h.litBits, h.litState, litDec, literals); err != nil {
-		return nil, 0, err
+	if err := decodeLiterals(stream, litEnd, 0, h.litBits, h.litState, litDec, literals); err != nil {
+		return nil, 0, nil, err
 	}
-	lmdPayload := in[h.headerSize+int(h.litBytes) : need]
-	out, err := decodeLMD(lmdPayload, h.lmdBits, h.lState, h.mState, h.dState, h.matches, literals, lDec, mDec, dDec, int(h.raw))
+	lmdStart := litEnd
+	lmdEnd := off + need
+	out, err := decodeLMD(stream, lmdEnd, lmdStart, h.lmdBits, h.lState, h.mState, h.dState, h.matches, literals, lDec, mDec, dDec, prevOut, int(h.raw))
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, nil, err
 	}
-	return out, need, nil
+	hh := h
+	return out, need, &hh, nil
 }
 
 func parseLZFSEHeader(in []byte, v2 bool) (lzfseHeader, error) {
@@ -251,26 +268,37 @@ type fseIn struct {
 	nbits int
 	buf   []byte
 	pos   int // next unread index from the end; we read backwards
+	start int // earliest readable index; Apple lets literal streams walk into the header
 }
 
-func (s *fseIn) init(payload []byte, n int) error {
-	s.buf = payload
-	s.pos = len(payload)
+func loadLE64(buf []byte, pos int) uint64 {
+	var tmp [8]byte
+	if pos < len(buf) {
+		copy(tmp[:], buf[pos:])
+	}
+	return binary.LittleEndian.Uint64(tmp[:])
+}
+
+func (s *fseIn) init(buf []byte, pos, start, n int) error {
+	s.buf = buf
+	s.pos = pos
+	s.start = start
+	if start < 0 || pos > len(buf) || start > pos {
+		return fmt.Errorf("lzfse: truncated fse stream")
+	}
 	if n != 0 {
-		if s.pos < 8 {
+		if s.pos-s.start < 8 {
 			return fmt.Errorf("lzfse: truncated fse stream")
 		}
 		s.pos -= 8
-		s.accum = binary.LittleEndian.Uint64(s.buf[s.pos:])
+		s.accum = loadLE64(s.buf, s.pos)
 		s.nbits = n + 64
 	} else {
-		if s.pos < 7 {
+		if s.pos-s.start < 7 {
 			return fmt.Errorf("lzfse: truncated fse stream")
 		}
 		s.pos -= 7
-		var tmp [8]byte
-		copy(tmp[:], s.buf[s.pos:s.pos+7])
-		s.accum = binary.LittleEndian.Uint64(tmp[:]) & 0xffffffffffffff
+		s.accum = loadLE64(s.buf, s.pos) & 0xffffffffffffff
 		s.nbits = 56
 	}
 	if s.nbits < 56 || s.nbits >= 64 || s.accum>>s.nbits != 0 {
@@ -279,19 +307,17 @@ func (s *fseIn) init(payload []byte, n int) error {
 	return nil
 }
 
-func (s *fseIn) flush() error {
+func (s *fseIn) flush(start int) error {
 	nbits := (63 - s.nbits) &^ 7
 	if nbits == 0 {
 		return nil
 	}
 	nbytes := nbits >> 3
-	if s.pos < nbytes {
+	if s.pos-nbytes < start {
 		return fmt.Errorf("lzfse: fse stream underrun")
 	}
 	s.pos -= nbytes
-	var tmp [8]byte
-	copy(tmp[:], s.buf[s.pos:])
-	incoming := binary.LittleEndian.Uint64(tmp[:])
+	incoming := loadLE64(s.buf, s.pos)
 	mask := uint64(1)<<nbits - 1
 	s.accum = s.accum<<nbits | incoming&mask
 	s.nbits += nbits
@@ -371,16 +397,14 @@ func fseInitValue(nstates, nsymbols int, freq []uint16, vbits []byte, vbase []in
 	}
 }
 
-func decodeLiterals(payload []byte, nbits int, state [4]uint16, table []int32, out []byte) error {
+func decodeLiterals(stream []byte, end, start, nbits int, state [4]uint16, table []int32, out []byte) error {
 	var in fseIn
-	if err := in.init(payload, nbits); err != nil {
+	if err := in.init(stream, end, start, nbits); err != nil {
 		return err
 	}
-	bufPos := in.pos
-	_ = bufPos
 	st := state
 	for i := 0; i < len(out); i += 4 {
-		if err := in.flush(); err != nil {
+		if err := in.flush(start); err != nil {
 			return err
 		}
 		for s := 0; s < 4; s++ {
@@ -395,24 +419,28 @@ func decodeLiterals(payload []byte, nbits int, state [4]uint16, table []int32, o
 	return nil
 }
 
-func decodeLMD(payload []byte, nbits int, lState, mState, dState uint16, matches uint32, literals []byte, lDec, mDec, dDec []fseValue, raw int) ([]byte, error) {
+func decodeLMD(stream []byte, end, start, nbits int, lState, mState, dState uint16, matches uint32, literals []byte, lDec, mDec, dDec []fseValue, prevOut []byte, raw int) ([]byte, error) {
 	var in fseIn
-	if err := in.init(payload, nbits); err != nil {
+	if err := in.init(stream, end, start, nbits); err != nil {
 		return nil, err
 	}
-	out := make([]byte, 0, raw)
+	// Match distances are relative to the full decoded stream, so a later
+	// block can copy bytes from an earlier block.
+	out := make([]byte, len(prevOut), len(prevOut)+raw)
+	copy(out, prevOut)
+	base := len(out)
 	lit := 0
 	D := -1
 	for n := uint32(0); n < matches; n++ {
-		if err := in.flush(); err != nil {
+		if err := in.flush(0); err != nil {
 			return nil, err
 		}
 		L := fseValueDecode(&lState, lDec, &in)
-		if err := in.flush(); err != nil {
+		if err := in.flush(0); err != nil {
 			return nil, err
 		}
 		M := fseValueDecode(&mState, mDec, &in)
-		if err := in.flush(); err != nil {
+		if err := in.flush(0); err != nil {
 			return nil, err
 		}
 		nd := fseValueDecode(&dState, dDec, &in)
@@ -431,13 +459,11 @@ func decodeLMD(payload []byte, nbits int, lState, mState, dState uint16, matches
 			out = append(out, out[len(out)-D])
 		}
 	}
-	if lit < len(literals) {
-		out = append(out, literals[lit:]...)
+	block := out[base:]
+	if len(block) != raw {
+		return nil, fmt.Errorf("lzfse: decoded %d bytes, want %d", len(block), raw)
 	}
-	if len(out) != raw {
-		return nil, fmt.Errorf("lzfse: decoded %d bytes, want %d", len(out), raw)
-	}
-	return out, nil
+	return block, nil
 }
 
 func fseValueDecode(state *uint16, table []fseValue, in *fseIn) int32 {

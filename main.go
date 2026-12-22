@@ -30,6 +30,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "  ls       List files in a disk image\n")
 		fmt.Fprintf(os.Stderr, "  extract  Extract a path from a disk image\n")
 		fmt.Fprintf(os.Stderr, "  version  Print CFBundleShortVersionString from an app or disk image\n")
+		fmt.Fprintf(os.Stderr, "  verify   Check that a disk image is fully readable\n")
 		fmt.Fprintf(os.Stderr, "\nOptions:\n")
 		flag.PrintDefaults()
 		fmt.Fprintf(os.Stderr, "\nExamples:\n")
@@ -76,6 +77,11 @@ func main() {
 		}
 	case "version":
 		if err := cmd.VersionCommand(args); err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			os.Exit(1)
+		}
+	case "verify":
+		if err := cmd.VerifyCommand(args); err != nil {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 			os.Exit(1)
 		}

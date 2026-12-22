@@ -79,6 +79,20 @@ func TestDMGMultiAppError(t *testing.T) {
 	}
 }
 
+func TestDMGVerify(t *testing.T) {
+	dir := t.TempDir()
+	image := filepath.Join(dir, "Sample.dmg")
+	if err := os.WriteFile(image, koly.SampleImage("hfs"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyCommand([]string{image}); err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyCommand([]string{filepath.Join(dir, "missing.dmg")}); err == nil {
+		t.Fatal("missing image verified")
+	}
+}
+
 func TestDMGVersion(t *testing.T) {
 	dir := t.TempDir()
 	image := filepath.Join(dir, "Sample.dmg")

@@ -16,7 +16,8 @@ entries, err := vol.ReadDir("/")
 `Volume` is the HFS+ or APFS volume that holds `.app` bundles. `ReadDir`,
 `Lstat`, `Open`, `Readlink` and `Xattrs` present the live tree, including
 hard links, resource forks and `decmpfs` file contents. `Extract` writes a
-path to a host directory.
+path to a host directory. `Verify` decodes every mapped run and reads every
+volume entry.
 
 Encrypted images, FileVault volumes, sparse bundles and segmented
 `.dmgpart` sets are refused.

@@ -83,7 +83,7 @@ func encodeChunk(kind uint32, disk []byte) []byte {
 	case chunkADC:
 		return adcLiterals(disk)
 	case chunkLZFSE:
-		return lzfseRaw(disk)
+		return lzfseCompressed(disk)
 	case chunkLZMA:
 		return xzUncompressed(disk)
 	default:

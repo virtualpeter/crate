@@ -29,6 +29,39 @@ func TestGeneratedAPFS(t *testing.T) {
 	checkSampleVolume(t, path)
 }
 
+func TestVerifyGenerated(t *testing.T) {
+	raw := SampleHFSDisk()
+	for _, kind := range []uint32{chunkRaw, chunkZlib, chunkADC, chunkLZFSE, chunkLZMA} {
+		t.Run(chunkName(kind), func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "hfs.dmg")
+			if err := os.WriteFile(path, wrapUDIF(raw, kind), 0644); err != nil {
+				t.Fatal(err)
+			}
+			if err := Verify(path); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	path := filepath.Join(t.TempDir(), "apfs.dmg")
+	if err := os.WriteFile(path, wrapUDIF(SampleAPFSDisk(), chunkZlib), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := Verify(path); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestVerifyTruncated(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "short.dmg")
+	data := SampleImage("hfs")
+	if err := os.WriteFile(path, data[:len(data)/2], 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := Verify(path); err == nil {
+		t.Fatal("truncated image verified")
+	}
+}
+
 func TestRefuseEncrypted(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "enc.dmg")
 	data := make([]byte, 1024)
