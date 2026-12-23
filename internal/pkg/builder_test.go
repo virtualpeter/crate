@@ -566,8 +566,8 @@ func TestBuildAssembled(t *testing.T) {
 		modes[e.Path] = e.Mode
 	}
 	for _, path := range []string{".", "./Applications", "./Library", "./private", "./private/etc", "./private/etc/paths.d"} {
-		if mode, ok := modes[path]; !ok || mode != 0 {
-			t.Errorf("%s BOM mode = %o, present %v; want 0", path, mode, ok)
+		if mode, ok := modes[path]; !ok || mode != 0o40755 {
+			t.Errorf("%s BOM mode = %o, present %v; want 40755", path, mode, ok)
 		}
 	}
 	for _, path := range []string{"./Applications/TestApp.app", "./Library/LaunchDaemons", "./private/etc/paths.d/myapp"} {

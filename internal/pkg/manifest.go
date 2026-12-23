@@ -36,7 +36,6 @@ type node struct {
 	sidecar   bool
 	data      []byte // AppleDouble bytes for a sidecar
 	owner     uint32 // owner's unix mode, for the BOM sidecar record
-	preserve  bool   // BOM mode 0: Installer must not chmod, chown, or apply xattrs
 	uid, gid  uint32
 	src       int // source index, or -1 for a generated directory
 	xattrs    map[string][]byte
@@ -59,7 +58,7 @@ type manifest struct {
 }
 
 func (m *manifest) zeroRoot() bool {
-	return m.component || m.assembled
+	return m.component
 }
 
 type inode struct{ dev, ino uint64 }
@@ -324,9 +323,6 @@ func scanAssembled(sources []Source) (*manifest, error) {
 	for i, name := range names {
 		nodes[i] = byName[name]
 		nodes[i].children = 0
-		if nodes[i].mode.IsDir() && nodes[i].source == "" {
-			nodes[i].preserve = true
-		}
 	}
 	regroupNodeLinks(nodes)
 	m := &manifest{assembled: true, dmgs: newDMGCache()}
@@ -364,14 +360,7 @@ func scanSourceAt(s Source) (*manifest, error) {
 		}
 		prefix := payloadName(s.Dest)
 		for i := range part.nodes {
-			root := part.nodes[i].name == "."
 			part.nodes[i].name = remapName(part.nodes[i].name, prefix)
-			if root {
-				// The destination is an existing directory the contents are
-				// placed in, like the payload root. Its own mode and xattrs
-				// must not be applied.
-				part.nodes[i].preserve = true
-			}
 		}
 		return part, nil
 	case SourceBinary:
@@ -731,7 +720,9 @@ func (s *sourceFile) Close() error {
 
 // bomEntries describes the tree for gobom after writePayload has recorded
 // the checksums. Unset owners are root:wheel. A component's root has mode 0,
-// so Installer leaves the install location's permissions alone.
+// so Installer leaves the install location's permissions alone. Assembled
+// packages record generated ancestor directories as 40755, matching
+// pkgbuild --root.
 func (m *manifest) bomEntries() ([]gobom.Entry, error) {
 	entries := make([]gobom.Entry, len(m.nodes))
 	for i, n := range m.nodes {
@@ -757,7 +748,7 @@ func (m *manifest) bomEntries() ([]gobom.Entry, error) {
 		entries[i] = e
 	}
 	for i := range entries {
-		if m.nodes[i].preserve || m.zeroRoot() && i == 0 {
+		if m.zeroRoot() && i == 0 {
 			entries[i].Mode = 0
 			entries[i].UID, entries[i].GID = 0, 0
 		}
@@ -773,7 +764,7 @@ func (m *manifest) owners() map[string]gobom.Owner {
 			continue
 		}
 		owner := gobom.Owner{UID: n.uid, GID: n.gid}
-		if n.preserve || m.zeroRoot() && i == 0 {
+		if m.zeroRoot() && i == 0 {
 			owner = gobom.Owner{}
 		}
 		out[n.name] = owner
@@ -784,13 +775,10 @@ func (m *manifest) owners() map[string]gobom.Owner {
 // preservedPaths lists directories whose BOM mode is 0 so Installer leaves
 // an existing directory's permissions and owner alone.
 func (m *manifest) preservedPaths() []string {
-	var names []string
-	for i, n := range m.nodes {
-		if n.preserve || m.zeroRoot() && i == 0 {
-			names = append(names, n.name)
-		}
+	if m.zeroRoot() {
+		return []string{"."}
 	}
-	return names
+	return nil
 }
 
 // stage materialises the tree at dst for tools that need a real directory,

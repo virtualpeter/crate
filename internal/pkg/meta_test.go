@@ -117,8 +117,8 @@ func TestPackageMetadata(t *testing.T) {
 		t.Errorf("admin CPIO owner %s", owners["./Applications/TestApp.app"])
 	}
 	for _, path := range []string{".", "./Applications", "./Library"} {
-		if e := bom[path]; e.Mode != 0 || e.UID != 0 || e.GID != 0 {
-			t.Errorf("%s preserved mode=%o owner=%d/%d", path, e.Mode, e.UID, e.GID)
+		if e := bom[path]; e.Mode != 0o40755 || e.UID != 0 || e.GID != 80 {
+			t.Errorf("%s mode=%o owner=%d/%d, want 40755 0/80", path, e.Mode, e.UID, e.GID)
 		}
 	}
 
@@ -148,12 +148,12 @@ func TestPackageMetadata(t *testing.T) {
 		}
 	}
 
-	if err := Build(BuildConfig{
-		Sources: sources, OutputPath: filepath.Join(t.TempDir(), "bad.pkg"),
-		Identifier: "org.example.Sample", Version: "1",
-		Metadata: []MetaRule{{Path: "/Applications", Owner: "root:admin"}},
-	}); err == nil {
-		t.Fatal("accepted metadata on a preserved directory")
+	bom, _, _ = build(BuildConfig{
+		Sources: sources, NoXattrs: true,
+		Metadata: []MetaRule{{Path: "/Applications", Mode: "755", Owner: "root:admin"}},
+	})
+	if e := bom["./Applications"]; e.Mode != 0o40755 || e.GID != 80 {
+		t.Errorf("metadata on ./Applications: mode=%o owner=%d/%d", e.Mode, e.UID, e.GID)
 	}
 	if err := Build(BuildConfig{
 		Sources: sources, OutputPath: filepath.Join(t.TempDir(), "missing.pkg"),

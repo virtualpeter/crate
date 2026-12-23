@@ -323,8 +323,10 @@ The same AppleDouble rules apply inside `Scripts`.
 
 Use the same paths, types, modes, sizes and intended ownership as the
 payload. The default owner is `0/0` without changing the input files.
-`--owner` and JSON metadata can set other owners. Preserved directories
-stay mode `0` and owner `0/0`. This is Crate's policy for these packages,
+`--owner` and JSON metadata can set other owners. A component package's
+payload root stays mode `0` and owner `0/0`, matching `pkgbuild --component`.
+Assembled ancestor directories use `40755` by default, matching
+`pkgbuild --root`. This is Crate's policy for these packages,
 not a rule that every macOS package must have the same owner.
 
 - With the Go backend, Crate passes the manifest and the checksums recorded
@@ -462,13 +464,13 @@ so Installer leaves the install location's own permissions alone.
 
 A package with more than one source, any `dest==src` value, or any `--file`
 sets `install-location` to `/` and writes absolute payload paths such as
-`./Applications/Sample.app` and `./private/etc/paths.d/sample`. The BOM mode
-of `/` and of every generated ancestor (`./Applications`, `./usr`,
-`./usr/local`, `./private/etc`, and the directory an `--inputdir` installs
-into) is `0`, and those directories carry no extended attributes. Installer
-then leaves an existing directory's permissions and owner alone. Directories
-and files from the source keep their modes. Bundle rules then follow
-`--inputdir`: every top-level bundle is recorded.
+`./Applications/Sample.app` and `./private/etc/paths.d/sample`. Generated
+ancestors (`./Applications`, `./usr`, `./usr/local`, `./private/etc`, and
+the directory an `--inputdir` installs into) are recorded as `40755`,
+matching `pkgbuild --root`. `--overwrite-permissions=false` leaves an
+existing directory's permissions alone. Directories and files from the
+source keep their modes. Bundle rules then follow `--inputdir`: every
+top-level bundle is recorded.
 
 ### Counters
 

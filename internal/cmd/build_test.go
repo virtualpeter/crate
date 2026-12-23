@@ -351,15 +351,13 @@ func TestOwnerAndMetadata(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, e := range bom {
-		switch e.Path {
-		case ".", "./Applications":
-			if e.Mode != 0 || e.UID != 0 || e.GID != 0 {
-				t.Errorf("%s preserved mode=%o owner=%d/%d", e.Path, e.Mode, e.UID, e.GID)
+		if e.Path == "." || e.Path == "./Applications" {
+			if e.Mode != 0o40755 {
+				t.Errorf("%s mode=%o, want 40755", e.Path, e.Mode)
 			}
-		default:
-			if e.UID != 0 || e.GID != 80 {
-				t.Errorf("%s owner %d/%d, want 0/80", e.Path, e.UID, e.GID)
-			}
+		}
+		if e.UID != 0 || e.GID != 80 {
+			t.Errorf("%s owner %d/%d, want 0/80", e.Path, e.UID, e.GID)
 		}
 	}
 

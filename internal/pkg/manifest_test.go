@@ -167,7 +167,7 @@ func TestScanAssembled(t *testing.T) {
 			t.Errorf("assembled tree missing %s: %s", want, got)
 		}
 	}
-	if !m.assembled || m.component || !m.zeroRoot() {
+	if !m.assembled || m.component || m.zeroRoot() {
 		t.Fatalf("assembled=%v component=%v", m.assembled, m.component)
 	}
 

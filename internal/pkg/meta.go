@@ -154,7 +154,7 @@ func (m *manifest) applyMetadata(config BuildConfig, sources []Source) error {
 		if n.sidecar {
 			continue
 		}
-		preserved := n.preserve || m.zeroRoot() && i == 0
+		preserved := m.zeroRoot() && i == 0
 		abs := installPath(m, n.name, install)
 		var exact *preparedRule
 		var prefixes []preparedRule
@@ -204,7 +204,7 @@ func (m *manifest) applyMetadata(config BuildConfig, sources []Source) error {
 
 func sourceIsTree(m *manifest, src int, compat bool) bool {
 	for i, n := range m.nodes {
-		if n.sidecar || n.preserve || n.source == "" || m.zeroRoot() && i == 0 {
+		if n.sidecar || n.source == "" || m.zeroRoot() && i == 0 {
 			continue
 		}
 		if !compat && n.src != src {

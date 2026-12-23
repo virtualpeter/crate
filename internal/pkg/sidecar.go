@@ -20,7 +20,7 @@ func (m *manifest) attachSidecars() error {
 	consumed := make(map[string]bool)
 	sidecars := make(map[string]node)
 	for i, n := range m.nodes {
-		if n.name == "." || n.preserve || isSidecarName(n.name) {
+		if n.name == "." || isSidecarName(n.name) {
 			continue
 		}
 		attrs, err := readNodeAttrs(n)
