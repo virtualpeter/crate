@@ -103,9 +103,11 @@ func ExtractCommand(args []string) error {
 		return err
 	}
 	if runtime.GOOS == "darwin" {
-		return restoreNativeAttrs(vol, "/"+inner, dest)
+		if err := restoreNativeAttrs(vol, "/"+inner, dest); err != nil {
+			return err
+		}
 	}
-	return nil
+	return pkg.StripExtractSkippedXattrs(dest)
 }
 
 func openDMGArg(arg string) (*koly.Image, string, error) {
@@ -254,7 +256,7 @@ func applyHostAttrs(vol *koly.Volume, volPath, host string) error {
 		return err
 	}
 	for name, val := range attrs {
-		if name == "com.apple.decmpfs" {
+		if pkg.SkipXattr(name) {
 			continue
 		}
 		if err := pkg.SetXattr(host, name, val); err != nil {

@@ -310,6 +310,12 @@ Bytes         6   6   6    6   6   6     6    6    11        6       11
   directory's subtree; the payload root has none. Sidecar CPIO mode is
   `100644` and `nlink` is copied from the owner. Directory `nlink` counts
   only real children, not sidecars. `--no-xattrs` omits these entries.
+  Host-only attributes are omitted even when present on the source:
+  quarantine, `com.apple.provenance`, `com.apple.macl`, download source
+  and date, last-used dates, `com.apple.TextEncoding`, Spotlight label
+  IDs, `com.apple.decmpfs` and `com.apple.fs.symlink`. Finder info,
+  resource forks, `com.apple.cs.*` signatures and other app-specific
+  names are kept.
 
 ## Scripts
 

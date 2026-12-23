@@ -70,4 +70,6 @@ func getXattrBuf(path, name string, buf []byte) (int, error) {
 	return int(r), nil
 }
 
-func keepXattr(name string) bool { return strings.HasPrefix(name, "user.") }
+func keepXattr(name string) bool {
+	return strings.HasPrefix(name, "user.") && !SkipXattr(name)
+}

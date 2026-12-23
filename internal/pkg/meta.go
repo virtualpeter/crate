@@ -232,7 +232,10 @@ func applyFields(n *node, f metaFields) {
 		setNodePerm(n, *f.fileMode)
 	}
 	if f.xattrsSet {
-		n.xattrs = cloneAttrs(f.xattrs)
+		n.xattrs = dropSkippedXattrs(cloneAttrs(f.xattrs))
+		if n.xattrs == nil {
+			n.xattrs = map[string][]byte{}
+		}
 		n.xattrsSet = true
 	}
 }

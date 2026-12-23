@@ -71,4 +71,4 @@ func getXattrBuf(path, name string, buf []byte) (int, error) {
 	return int(r), nil
 }
 
-func keepXattr(string) bool { return true }
+func keepXattr(name string) bool { return !SkipXattr(name) }

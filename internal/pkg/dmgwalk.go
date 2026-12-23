@@ -74,7 +74,7 @@ func (m *manifest) walkDMG(image, inner, prefix string, filter bool) error {
 		}
 		n.xattrs = map[string][]byte{}
 		for k, v := range attrs {
-			if k == "com.apple.decmpfs" {
+			if SkipXattr(k) {
 				continue
 			}
 			n.xattrs[k] = v
@@ -172,10 +172,7 @@ func dmgXattrs(n node) (map[string][]byte, error) {
 		return nil, err
 	}
 	if n.xattrsSet {
-		if len(n.xattrs) == 0 {
-			return nil, nil
-		}
-		return n.xattrs, nil
+		return dropSkippedXattrs(n.xattrs), nil
 	}
 	attrs, err := vol.Xattrs(n.inner)
 	if err != nil {
@@ -183,15 +180,12 @@ func dmgXattrs(n node) (map[string][]byte, error) {
 	}
 	out := map[string][]byte{}
 	for k, v := range attrs {
-		if k == "com.apple.decmpfs" {
+		if SkipXattr(k) {
 			continue
 		}
 		out[k] = v
 	}
-	if len(out) == 0 {
-		return nil, nil
-	}
-	return out, nil
+	return dropSkippedXattrs(out), nil
 }
 
 var _ = koly.Info{}

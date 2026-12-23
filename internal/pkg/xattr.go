@@ -17,17 +17,69 @@ func splitXattrNames(buf []byte) []string {
 	return names
 }
 
+// QuarantineXattr reports whether name is a Gatekeeper quarantine attribute.
+func QuarantineXattr(name string) bool {
+	if name == "" {
+		return false
+	}
+	base := name
+	if i := strings.LastIndexByte(name, '.'); i >= 0 {
+		base = name[i+1:]
+	}
+	return strings.EqualFold(name, "com.apple.quarantine") || strings.EqualFold(base, "quarantine")
+}
+
+// SkipXattr reports whether crate omits name when packaging or restoring.
+// Finder info, resource forks, code-signing attributes and app-specific
+// names are kept. Host-only metadata such as provenance is dropped.
+func SkipXattr(name string) bool {
+	if name == "" {
+		return false
+	}
+	if QuarantineXattr(name) {
+		return true
+	}
+	switch strings.ToLower(name) {
+	case "com.apple.provenance",
+		"com.apple.macl",
+		"com.apple.metadata:kmditemwherefroms",
+		"com.apple.metadata:kmditemdownloadeddate",
+		"com.apple.lastuseddate#ps",
+		"com.apple.lastuseddate",
+		"com.apple.textencoding",
+		"com.apple.decmpfs",
+		"com.apple.fs.symlink":
+		return true
+	}
+	return strings.HasPrefix(strings.ToLower(name), "com.apple.metadata:kmdlabel_")
+}
+
+func dropSkippedXattrs(attrs map[string][]byte) map[string][]byte {
+	if len(attrs) == 0 {
+		return nil
+	}
+	out := make(map[string][]byte, len(attrs))
+	for name, val := range attrs {
+		if SkipXattr(name) {
+			continue
+		}
+		out[name] = val
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 // readNodeAttrs collects host attributes and any AppleDouble sidecar already
 // stored beside the owner. Host values win when both are present.
 func readNodeAttrs(n node) (map[string][]byte, error) {
 	if n.xattrsSet {
-		if len(n.xattrs) == 0 {
-			return nil, nil
-		}
-		return cloneAttrs(n.xattrs), nil
+		return dropSkippedXattrs(cloneAttrs(n.xattrs)), nil
 	}
 	if n.image != "" {
-		return dmgXattrs(n)
+		attrs, err := dmgXattrs(n)
+		return dropSkippedXattrs(attrs), err
 	}
 	attrs := make(map[string][]byte)
 	if n.source != "" {
@@ -36,7 +88,7 @@ func readNodeAttrs(n node) (map[string][]byte, error) {
 			return nil, err
 		}
 		for _, name := range names {
-			if !keepXattr(name) {
+			if !keepXattr(name) || SkipXattr(name) {
 				continue
 			}
 			val, err := getXattr(n.source, name)
@@ -53,6 +105,9 @@ func readNodeAttrs(n node) (map[string][]byte, error) {
 			parsed, err := decodeAppleDouble(data)
 			if err == nil {
 				for name, val := range parsed {
+					if SkipXattr(name) {
+						continue
+					}
 					if _, ok := attrs[name]; !ok {
 						attrs[name] = val
 					}
@@ -60,10 +115,7 @@ func readNodeAttrs(n node) (map[string][]byte, error) {
 			}
 		}
 	}
-	if len(attrs) == 0 {
-		return nil, nil
-	}
-	return attrs, nil
+	return dropSkippedXattrs(attrs), nil
 }
 
 func xattrUnsupported(err error) bool {
@@ -77,4 +129,48 @@ func xattrUnsupported(err error) bool {
 
 func isSidecarName(name string) bool {
 	return strings.HasPrefix(filepath.Base(name), "._")
+}
+
+// StripExtractSkippedXattrs removes host-only attributes from AppleDouble
+// sidecars left beside dest after extract. Native restore on macOS already
+// skips those attributes and deletes the sidecars.
+func StripExtractSkippedXattrs(dest string) error {
+	info, err := os.Lstat(dest)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return stripSidecarSkippedXattrs(filepath.Join(filepath.Dir(dest), "._"+filepath.Base(dest)))
+	}
+	return filepath.WalkDir(dest, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() || !strings.HasPrefix(d.Name(), "._") {
+			return nil
+		}
+		return stripSidecarSkippedXattrs(p)
+	})
+}
+
+func stripSidecarSkippedXattrs(path string) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	attrs, err := decodeAppleDouble(data)
+	if err != nil {
+		return nil
+	}
+	filtered := dropSkippedXattrs(attrs)
+	if len(filtered) == len(attrs) {
+		return nil
+	}
+	if len(filtered) == 0 {
+		return os.Remove(path)
+	}
+	return os.WriteFile(path, encodeAppleDouble(filtered), 0644)
 }

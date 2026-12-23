@@ -51,6 +51,10 @@ crate build --app "/Applications==GoogleChrome.dmg:Google Chrome.app"
 `crate verify` decodes every mapped run, then walks each volume and reads
 directories, files, symlinks and xattrs.
 
+`crate extract` restores extended attributes that belong to the files, such as
+Finder info, resource forks and `com.apple.cs.*` code signatures. Host-only
+metadata such as quarantine, provenance, MACL and download source is omitted.
+
 `crate version` prints `CFBundleShortVersionString` from the app's
 `Info.plist`. A bare image is accepted when the volume has exactly one
 `.app`; otherwise name the app as `Image.dmg:App.app`.
@@ -87,7 +91,7 @@ crate build --app /Applications==./MyApp.app --inputdir /Library==./Library --fi
 - `--version`: Package version (default: `1.0.0`)
 - `--location`: Installation location for a single bare `--app`, `--inputdir` or `--binary` (default: `/Applications`, `/usr/local` or `/usr/local/bin`)
 - `--scripts`: Directory of install scripts. `preinstall` and `postinstall` are recorded in PackageInfo. Every other file in the directory is archived with them so the scripts can use it after Installer unpacks `Scripts`.
-- `--no-xattrs`: Omit AppleDouble `._` sidecars. By default Crate stores extended attributes the way `pkgbuild` does.
+- `--no-xattrs`: Omit AppleDouble `._` sidecars. By default Crate stores extended attributes such as Finder info, resource forks and `com.apple.cs.*` signatures. Host-only metadata such as quarantine, provenance, MACL and download source is always omitted.
 - `--compression`: Payload compression. `legacy` or `gzip` (default) is gzip, which every macOS version reads. `pbzx` and `latest` write the LZMA2-based format that `pkgbuild --compression latest` uses: about 30% smaller than gzip, and several times slower to build. It needs macOS 10.10 or later. `latest` falls back to gzip when `--min-os-version` is older than 10.10; `pbzx` fails instead. `--scripts` stays gzip.
 - `--min-os-version`: Records `minimumSystemVersion` in PackageInfo, as `pkgbuild --min-os-version` does. With `pbzx` it defaults to `12.0`.
 - `--config`: Read packages from a JSON manifest (see below).
@@ -152,7 +156,8 @@ is the object key; a nested `"id"` is rejected.
 object can set `src`, optional `dest`, and metadata for every entry that
 source contributes: `owner`, `mode`, `file-mode`, `dir-mode` and `xattrs`.
 `mode` is for a single file. A tree uses `file-mode` and `dir-mode`. `xattrs`
-replaces the host attributes; `{}` strips them.
+replaces the host attributes; `{}` strips them. Host-only names in `xattrs`
+are ignored.
 
 `"metadata"` is a list of path rules. `path` is an absolute install path. A
 path ending in `/` matches that directory and everything under it. Any other
@@ -419,7 +424,7 @@ go run . build --inputdir ./testdata --output test.pkg --id com.example.test
 - **Install Scripts**: `--scripts` archives the directory and records `preinstall` and `postinstall`. Bundle-specific component-plist scripts are not supported.
 - **Distribution Packages**: Crate builds component packages only. A nested `--config` writes one `.pkg` per id; it does not wrap them in a product archive.
 - **Options**: No `--filter` or `--nopayload`. Bundle rules are flags rather than a `--component-plist`, and apply to every top-level bundle; per-bundle scripts and `BundlePreviousNames` are not supported. Compression is gzip or pbzx; Crate has no other formats such as LZFSE.
-- **Metadata**: The default owner is `root:wheel`. `--owner` and JSON `owner`, source objects and `metadata` rules can change owner, mode and xattrs. ACLs are not packaged. Extended attributes and resource forks are stored as AppleDouble sidecars unless `--no-xattrs` is set. Linux builds can read `user.*` attributes only.
+- **Metadata**: The default owner is `root:wheel`. `--owner` and JSON `owner`, source objects and `metadata` rules can change owner, mode and xattrs. ACLs are not packaged. Extended attributes and resource forks are stored as AppleDouble sidecars unless `--no-xattrs` is set. Host-only attributes such as quarantine, provenance, MACL and download source are never packaged or restored. Linux builds can read `user.*` attributes only.
 - **Installation**: The tests read and extract packages without installing them. Check first installs and upgrades on a disposable Mac or VM.
 
 ## Testing Generated Packages

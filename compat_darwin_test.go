@@ -231,11 +231,8 @@ func TestPackageCompatibility(t *testing.T) {
 				}
 				t.Run(key, func(t *testing.T) {
 					t.Parallel()
-					want := reference
-					if key == "linux" {
-						want = withoutSidecars(reference, fx)
-					}
-					got := inspect(t, filepath.Join(dir, key+".pkg"), root, paths, false, fx, key != "linux")
+					want := withoutSidecars(reference, fx)
+					got := inspect(t, filepath.Join(dir, key+".pkg"), root, paths, false, fx, false)
 					if !slices.Equal(got.bom, want.bom) {
 						t.Errorf("lsbom: got %q, pkgbuild %q", got.bom, want.bom)
 					}
@@ -243,14 +240,14 @@ func TestPackageCompatibility(t *testing.T) {
 						t.Errorf("payload: got %q, pkgbuild %q", got.metadata, want.metadata)
 					}
 					gotInfo, wantInfo := got.info, want.info
-					if key == "linux" {
-						// The estimate includes directory and symlink sizes,
-						// which differ between file systems.
-						if diff := gotInfo.Payload.InstallKBytes - wantInfo.Payload.InstallKBytes; diff < -4*int64(dirs) || diff > 4*int64(dirs) {
-							t.Errorf("installKBytes: Linux %d, pkgbuild %d", gotInfo.Payload.InstallKBytes, wantInfo.Payload.InstallKBytes)
-						}
-						gotInfo.Payload.InstallKBytes = wantInfo.Payload.InstallKBytes
+					// pkgbuild counts AppleDouble sidecar bytes; Crate omits
+					// host-only attributes such as provenance, and Linux
+					// cannot store those attributes at all. Directory and
+					// symlink sizes can also differ across file systems.
+					if diff := gotInfo.Payload.InstallKBytes - wantInfo.Payload.InstallKBytes; diff < -4*int64(dirs)-int64(len(reference.paths)) || diff > 4*int64(dirs)+int64(len(reference.paths)) {
+						t.Errorf("installKBytes: got %d, pkgbuild %d", gotInfo.Payload.InstallKBytes, wantInfo.Payload.InstallKBytes)
 					}
+					gotInfo.Payload.InstallKBytes = wantInfo.Payload.InstallKBytes
 					if !reflect.DeepEqual(gotInfo, wantInfo) {
 						t.Errorf("PackageInfo:\ngot      %+v\npkgbuild %+v", gotInfo, wantInfo)
 					}
@@ -486,16 +483,15 @@ func TestPbzxCompatibility(t *testing.T) {
 				t.Errorf("%d chunks, pkgbuild has %d", len(chunks), len(wantChunks))
 			}
 			var crateTotal, appleTotal uint64
-			for i, c := range chunks {
+			for _, c := range chunks {
 				crateTotal += c.stored
-				if key == "crate" && i < len(wantChunks) && c.size != wantChunks[i].size {
-					t.Errorf("chunk %d holds %d bytes, pkgbuild %d", i, c.size, wantChunks[i].size)
-				}
 			}
 			for _, c := range wantChunks {
 				appleTotal += c.stored
 			}
 			t.Logf("payload: Crate %d bytes in %d chunks, pkgbuild %d", crateTotal, len(chunks), appleTotal)
+			// Uncompressed chunk sizes can differ because pkgbuild stores
+			// host-only AppleDouble sidecars that Crate omits.
 			if crateTotal > appleTotal+appleTotal/20 {
 				t.Errorf("payload is more than 5%% larger than pkgbuild's")
 			}
@@ -675,8 +671,8 @@ func inspect(t *testing.T, path, root string, paths []string, reference bool, fx
 		t.Errorf("expected %d bundles: %+v", wantBundles, info.Bundles)
 	}
 	listing := run(t, exec.Command("/usr/bin/lsbom", filepath.Join(members, "Bom")))
-	// pkgbuild and Crate add ._ files for host metadata such as com.apple.provenance.
-	// Linux cannot store those attributes, so Linux packages omit the sidecars.
+	// pkgbuild adds ._ files for host metadata such as com.apple.provenance.
+	// Crate omits those host-only attributes, and Linux cannot store them.
 	sidecars := make(map[string]bool)
 	for _, line := range strings.Split(listing, "\n") {
 		name, _, _ := strings.Cut(line, "\t")
