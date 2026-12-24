@@ -47,6 +47,51 @@ func wrapUDIF(disk []byte, kind uint32) []byte {
 	}
 	putRun(0, kind, 0, sectors, 0, uint64(len(stored)))
 	putRun(1, chunkEnd, sectors, 0, uint64(len(stored)), 0)
+	return finishUDIF(stored, mish, sectors)
+}
+
+func wrapUDIFRuns(disk []byte, kind uint32, runSectors uint64) []byte {
+	if len(disk)%sectorSize != 0 {
+		panic("disk size")
+	}
+	if runSectors == 0 {
+		panic("run sectors")
+	}
+	sectors := uint64(len(disk) / sectorSize)
+	var stored []byte
+	type rec struct{ first, count, off, length uint64 }
+	var recs []rec
+	for first := uint64(0); first < sectors; first += runSectors {
+		count := runSectors
+		if first+count > sectors {
+			count = sectors - first
+		}
+		chunk := disk[first*sectorSize : (first+count)*sectorSize]
+		enc := encodeChunk(kind, chunk)
+		recs = append(recs, rec{first, count, uint64(len(stored)), uint64(len(enc))})
+		stored = append(stored, enc...)
+	}
+	mish := make([]byte, mishHeader+(len(recs)+1)*mishRun)
+	copy(mish, "mish")
+	binary.BigEndian.PutUint32(mish[4:], 1)
+	binary.BigEndian.PutUint64(mish[16:], sectors)
+	binary.BigEndian.PutUint32(mish[200:], uint32(len(recs)+1))
+	putRun := func(i int, k uint32, first, count, off, length uint64) {
+		r := mish[mishHeader+i*mishRun:]
+		binary.BigEndian.PutUint32(r[0:], k)
+		binary.BigEndian.PutUint64(r[8:], first)
+		binary.BigEndian.PutUint64(r[16:], count)
+		binary.BigEndian.PutUint64(r[24:], off)
+		binary.BigEndian.PutUint64(r[32:], length)
+	}
+	for i, rec := range recs {
+		putRun(i, kind, rec.first, rec.count, rec.off, rec.length)
+	}
+	putRun(len(recs), chunkEnd, sectors, 0, uint64(len(stored)), 0)
+	return finishUDIF(stored, mish, sectors)
+}
+
+func finishUDIF(stored, mish []byte, sectors uint64) []byte {
 
 	xml := `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

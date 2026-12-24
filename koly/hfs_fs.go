@@ -9,6 +9,7 @@ import (
 
 func (v *hfsVolume) finish() error {
 	v.resolveHardLinks()
+	v.indexChildren()
 	return v.loadAttrs()
 }
 
@@ -27,7 +28,7 @@ func (v *hfsVolume) resolveHardLinks() {
 	}
 	inodes := map[uint32]*hfsNode{}
 	if fileDir != nil {
-		for _, c := range v.children(fileDir.id) {
+		for _, c := range v.scanChildren(fileDir.id) {
 			var id uint32
 			if _, err := fmt.Sscanf(c.name, "iNode%d", &id); err == nil {
 				inodes[id] = c
@@ -36,7 +37,7 @@ func (v *hfsVolume) resolveHardLinks() {
 	}
 	dirs := map[uint32]*hfsNode{}
 	if dirDir != nil {
-		for _, c := range v.children(dirDir.id) {
+		for _, c := range v.scanChildren(dirDir.id) {
 			var id uint32
 			if _, err := fmt.Sscanf(c.name, "dir_%d", &id); err == nil {
 				dirs[id] = c
@@ -65,7 +66,7 @@ func (v *hfsVolume) resolveHardLinks() {
 	}
 }
 
-func (v *hfsVolume) children(parent uint32) []*hfsNode {
+func (v *hfsVolume) scanChildren(parent uint32) []*hfsNode {
 	var out []*hfsNode
 	for _, n := range v.nodes {
 		if n.parent == parent && n.id != parent {
@@ -73,6 +74,23 @@ func (v *hfsVolume) children(parent uint32) []*hfsNode {
 		}
 	}
 	return out
+}
+
+func (v *hfsVolume) indexChildren() {
+	v.kids = make(map[uint32][]*hfsNode, len(v.nodes))
+	for _, n := range v.nodes {
+		if n.parent == n.id {
+			continue
+		}
+		v.kids[n.parent] = append(v.kids[n.parent], n)
+	}
+}
+
+func (v *hfsVolume) children(parent uint32) []*hfsNode {
+	if v.kids == nil {
+		v.indexChildren()
+	}
+	return v.kids[parent]
 }
 
 func (v *hfsVolume) lookup(name string) (*hfsNode, error) {

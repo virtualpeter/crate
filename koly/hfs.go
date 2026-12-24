@@ -37,6 +37,7 @@ type hfsVolume struct {
 	extents   *btree
 	attrs     *btree
 	nodes     map[uint32]*hfsNode
+	kids      map[uint32][]*hfsNode
 	attrMap   map[uint32]map[string][]byte
 }
 

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sort"
 	"sync"
 )
 
@@ -79,6 +80,7 @@ func (img *Image) Close() error {
 	err := img.closer.Close()
 	img.closer = nil
 	img.ra = nil
+	img.cache = nil
 	return err
 }
 
@@ -194,7 +196,21 @@ func parseMish(b []byte) (blkxTable, error) {
 		}
 		t.runs = append(t.runs, run)
 	}
+	sort.Slice(t.runs, func(i, j int) bool { return t.runs[i].first < t.runs[j].first })
 	return t, nil
+}
+
+var zeroBuf [64 << 10]byte
+
+func copyZeros(dst []byte) {
+	for len(dst) > 0 {
+		n := copy(dst, zeroBuf[:])
+		dst = dst[n:]
+	}
+}
+
+func zeroRun(kind uint32) bool {
+	return kind == chunkZero || kind == chunkIgnore
 }
 
 func (img *Image) ReadAt(p []byte, off int64) (int, error) {
@@ -209,32 +225,41 @@ func (img *Image) ReadAt(p []byte, off int64) (int, error) {
 			}
 			return n, io.EOF
 		}
-		sector := uint64(off+int64(n)) / sectorSize
-		secOff := int((off + int64(n)) % sectorSize)
-		buf, err := img.sector(sector)
+		pos := off + int64(n)
+		sector := uint64(pos) / sectorSize
+		ti, ri, run, err := img.findRun(sector)
 		if err != nil {
 			return n, err
 		}
-		c := copy(p[n:], buf[secOff:])
+		runStart := int64(img.tables[ti].first+run.first) * sectorSize
+		runLen := int64(run.count) * sectorSize
+		runOff := pos - runStart
+		avail := runLen - runOff
+		if remain := img.Size() - pos; avail > remain {
+			avail = remain
+		}
+		if want := int64(len(p) - n); avail > want {
+			avail = want
+		}
+		if avail <= 0 {
+			return n, fmt.Errorf("sector %d is outside its run", sector)
+		}
+		if zeroRun(run.kind) {
+			copyZeros(p[n : n+int(avail)])
+			n += int(avail)
+			continue
+		}
+		data, err := img.runBytes(ti, ri, run)
+		if err != nil {
+			return n, err
+		}
+		if runOff >= int64(len(data)) {
+			return n, fmt.Errorf("sector %d is outside its run", sector)
+		}
+		c := copy(p[n:], data[runOff:])
 		n += c
 	}
 	return n, nil
-}
-
-func (img *Image) sector(sector uint64) ([]byte, error) {
-	ti, ri, run, err := img.findRun(sector)
-	if err != nil {
-		return nil, err
-	}
-	data, err := img.runBytes(ti, ri, run)
-	if err != nil {
-		return nil, err
-	}
-	off := int(sector-img.tables[ti].first-run.first) * sectorSize
-	if off+sectorSize > len(data) {
-		return nil, fmt.Errorf("sector %d is outside its run", sector)
-	}
-	return data[off : off+sectorSize], nil
 }
 
 func (img *Image) findRun(sector uint64) (int, int, blkxRun, error) {
@@ -243,7 +268,11 @@ func (img *Image) findRun(sector uint64) (int, int, blkxRun, error) {
 			continue
 		}
 		rel := sector - tab.first
-		for ri, run := range tab.runs {
+		ri := sort.Search(len(tab.runs), func(i int) bool {
+			return tab.runs[i].first+tab.runs[i].count > rel
+		})
+		if ri < len(tab.runs) {
+			run := tab.runs[ri]
 			if rel >= run.first && rel < run.first+run.count {
 				return ti, ri, run, nil
 			}
@@ -260,20 +289,17 @@ func (img *Image) runBytes(ti, ri int, run blkxRun) ([]byte, error) {
 		return b, nil
 	}
 	outLen := int(run.count) * sectorSize
-	var stored []byte
-	if run.kind != chunkZero && run.kind != chunkIgnore {
-		stored = make([]byte, run.length)
-		off := int64(img.dataFork + img.tables[ti].dataOffset + run.offset)
-		if _, err := img.ra.ReadAt(stored, off); err != nil {
-			return nil, err
-		}
+	if zeroRun(run.kind) {
+		return nil, fmt.Errorf("zero run %d/%d is not cached", ti, ri)
+	}
+	stored := make([]byte, run.length)
+	off := int64(img.dataFork + img.tables[ti].dataOffset + run.offset)
+	if _, err := img.ra.ReadAt(stored, off); err != nil {
+		return nil, err
 	}
 	out, err := decodeChunk(run.kind, stored, outLen)
 	if err != nil {
 		return nil, err
-	}
-	if len(img.cache) > 32 {
-		img.cache = map[cacheKey][]byte{}
 	}
 	img.cache[key] = out
 	return out, nil

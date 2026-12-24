@@ -2,8 +2,11 @@ package koly
 
 import (
 	"bytes"
+	"fmt"
 	"os"
+	"path"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -151,6 +154,141 @@ func checkSampleVolume(t *testing.T, path string) {
 	if err != nil || link != "Info.plist" {
 		t.Fatalf("extracted symlink %q %v", link, err)
 	}
+}
+
+func TestHFSLookup(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hfs.dmg")
+	if err := os.WriteFile(path, SampleImage("hfs"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	img, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer img.Close()
+	vol, err := img.Volume()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vol.hfs == nil || vol.hfs.kids == nil {
+		t.Fatal("HFS children were not indexed")
+	}
+	ents, err := vol.ReadDir("/Sample.app/Contents")
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := map[string]bool{}
+	for _, e := range ents {
+		names[e.Name] = true
+	}
+	for _, want := range []string{"Info.plist", "link", "hard-a", "hard-b", "packed.txt"} {
+		if !names[want] {
+			t.Fatalf("missing %s in %v", want, names)
+		}
+	}
+	plist, err := vol.ReadFile("/sample.app/contents/info.plist")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(plist, []byte("com.example.sample")) {
+		t.Fatalf("case-insensitive plist=%q", plist)
+	}
+	if _, err := vol.Lstat("/Sample.app/Contents/missing"); err == nil {
+		t.Fatal("missing path resolved")
+	}
+}
+
+func TestHFSIndexedTree(t *testing.T) {
+	v := &hfsVolume{nodes: map[uint32]*hfsNode{}}
+	v.nodes[hfsRootID] = &hfsNode{id: hfsRootID, parent: 1, name: "/", dir: true, mode: 0040755, nlink: 1}
+	id := uint32(16)
+	var paths []string
+	for d := 0; d < 20; d++ {
+		dirID := id
+		id++
+		dir := fmt.Sprintf("Dir%02d", d)
+		v.nodes[dirID] = &hfsNode{id: dirID, parent: hfsRootID, name: dir, dir: true, mode: 0040755, nlink: 1}
+		for f := 0; f < 25; f++ {
+			name := fmt.Sprintf("File%02d", f)
+			v.nodes[id] = &hfsNode{id: id, parent: dirID, name: name, mode: 0100644, nlink: 1}
+			paths = append(paths, "/"+dir+"/"+name)
+			id++
+		}
+	}
+	v.resolveHardLinks()
+	v.indexChildren()
+	if len(v.children(hfsRootID)) != 20 {
+		t.Fatalf("root children=%d", len(v.children(hfsRootID)))
+	}
+	for _, p := range paths {
+		n, err := v.lookup(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n.name != path.Base(p) {
+			t.Fatalf("%s -> %s", p, n.name)
+		}
+		folded := "/" + strings.ToLower(p[1:])
+		got, err := v.lookup(folded)
+		if err != nil {
+			t.Fatalf("case-insensitive %s: %v", folded, err)
+		}
+		if got != n {
+			t.Fatalf("case-insensitive %s resolved to %s", folded, got.name)
+		}
+	}
+}
+
+func TestUDIFManyRuns(t *testing.T) {
+	disk := SampleHFSDisk()
+	path := filepath.Join(t.TempDir(), "runs.dmg")
+	if err := os.WriteFile(path, wrapUDIFRuns(disk, chunkZlib, 8), 0644); err != nil {
+		t.Fatal(err)
+	}
+	img, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer img.Close()
+	if n := runCount(img); n <= 32 {
+		t.Fatalf("runs=%d, want more than 32", n)
+	}
+	got, err := img.ReadFull(0, len(disk))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, disk) {
+		t.Fatal("first pass mismatch")
+	}
+	cached := len(img.cache)
+	if cached <= 32 {
+		t.Fatalf("cached runs=%d, want more than 32", cached)
+	}
+	got, err = img.ReadFull(0, len(disk))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, disk) {
+		t.Fatal("second pass mismatch")
+	}
+	if len(img.cache) != cached {
+		t.Fatalf("cache grew from %d to %d", cached, len(img.cache))
+	}
+	vol, err := img.Volume()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := vol.ReadFile("/Sample.app/Contents/Info.plist"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func runCount(img *Image) int {
+	n := 0
+	for _, tab := range img.tables {
+		n += len(tab.runs)
+	}
+	return n
 }
 
 func chunkName(kind uint32) string {

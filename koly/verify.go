@@ -23,11 +23,22 @@ func (img *Image) Verify() error {
 	}
 	for ti, tab := range img.tables {
 		for ri, run := range tab.runs {
+			want := int(run.count) * sectorSize
+			if zeroRun(run.kind) {
+				if want == 0 {
+					continue
+				}
+				buf := make([]byte, sectorSize)
+				off := int64(tab.first+run.first) * sectorSize
+				if _, err := img.ReadAt(buf, off); err != nil {
+					return fmt.Errorf("%s run %d type %#x: %w", tableName(tab, ti), ri, run.kind, err)
+				}
+				continue
+			}
 			data, err := img.runBytes(ti, ri, run)
 			if err != nil {
 				return fmt.Errorf("%s run %d type %#x: %w", tableName(tab, ti), ri, run.kind, err)
 			}
-			want := int(run.count) * sectorSize
 			if len(data) != want {
 				return fmt.Errorf("%s run %d type %#x: decoded %d bytes, want %d", tableName(tab, ti), ri, run.kind, len(data), want)
 			}
