@@ -148,6 +148,21 @@ func archiveAppsSession(image string, sess *ArchiveSession) ([]string, error) {
 		defer x.Close()
 		return x.Apps()
 	}
+	if _, _, ok := SplitAEA(image); ok {
+		if sess != nil {
+			a, err := sess.aeas.archive(image)
+			if err != nil {
+				return nil, err
+			}
+			return a.Apps()
+		}
+		a, err := OpenAEA(image)
+		if err != nil {
+			return nil, err
+		}
+		defer a.Close()
+		return a.Apps()
+	}
 	cache := newDMGCache()
 	if sess != nil {
 		cache = sess.dmgs

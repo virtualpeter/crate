@@ -56,6 +56,7 @@ type manifest struct {
 	summed    []bool
 	dmgs      *dmgCache
 	xips      *xipCache
+	aeas      *aeaCache
 	sess      *ArchiveSession
 }
 
@@ -111,6 +112,9 @@ func (m *manifest) walk(src, prefix string, filter bool) error {
 	}
 	if image, inner, ok := SplitXIP(src); ok {
 		return m.walkXIP(image, inner, prefix, filter)
+	}
+	if image, inner, ok := SplitAEA(src); ok {
+		return m.walkAEA(image, inner, prefix, filter)
 	}
 	if image, inner, ok := SplitDMG(src); ok {
 		return m.walkDMG(image, inner, prefix, filter)
@@ -172,7 +176,7 @@ func scanDirectorySession(src string, filter bool, sess *ArchiveSession) (*manif
 	if sess == nil {
 		sess = NewArchiveSession()
 	}
-	m := &manifest{dmgs: sess.dmgs, xips: sess.xips, sess: sess}
+	m := &manifest{dmgs: sess.dmgs, xips: sess.xips, aeas: sess.aeas, sess: sess}
 	clean := src
 	if _, _, ok := SplitArchive(src); !ok {
 		clean = filepath.Clean(src)
@@ -199,7 +203,7 @@ func scanBundleSession(bundle string, sess *ArchiveSession) (*manifest, error) {
 		return nil, err
 	}
 	bundle = resolved
-	m := &manifest{component: true, dmgs: sess.dmgs, xips: sess.xips, sess: sess}
+	m := &manifest{component: true, dmgs: sess.dmgs, xips: sess.xips, aeas: sess.aeas, sess: sess}
 	if image, _, ok := SplitArchive(bundle); ok {
 		st, err := os.Stat(image)
 		if err != nil {
@@ -301,7 +305,7 @@ func scanBundleAtSession(bundle, payload string, sess *ArchiveSession) (*manifes
 	if err != nil {
 		return nil, err
 	}
-	m := &manifest{dmgs: sess.dmgs, xips: sess.xips, sess: sess}
+	m := &manifest{dmgs: sess.dmgs, xips: sess.xips, aeas: sess.aeas, sess: sess}
 	clean := resolved
 	if _, _, ok := SplitArchive(resolved); !ok {
 		clean = filepath.Clean(resolved)
@@ -355,7 +359,7 @@ func scanAssembledSession(sources []Source, sess *ArchiveSession) (*manifest, er
 		nodes[i].children = 0
 	}
 	regroupNodeLinks(nodes)
-	m := &manifest{assembled: true, dmgs: sess.dmgs, xips: sess.xips, sess: sess}
+	m := &manifest{assembled: true, dmgs: sess.dmgs, xips: sess.xips, aeas: sess.aeas, sess: sess}
 	for _, n := range nodes {
 		m.add(n)
 	}
@@ -714,6 +718,12 @@ func unchangedArchive(m *manifest, image string) error {
 		}
 		return nil
 	}
+	if _, _, ok := SplitAEA(image); ok {
+		if m.aeas != nil {
+			return m.aeas.unchanged(image)
+		}
+		return nil
+	}
 	if m.dmgs != nil {
 		return m.dmgs.unchanged(image)
 	}
@@ -730,6 +740,16 @@ func readArchiveNode(m *manifest, n node) ([]byte, error) {
 			return x.ReadFile(n.inner)
 		}
 		return readXIPFile(n)
+	}
+	if _, _, ok := SplitAEA(n.image); ok {
+		if m.aeas != nil {
+			a, err := m.aeas.archive(n.image)
+			if err != nil {
+				return nil, err
+			}
+			return a.ReadFile(n.inner)
+		}
+		return readAEAFile(n)
 	}
 	return readDMGNode(m, n)
 }
@@ -876,7 +896,7 @@ func (m *manifest) stage(dst string) error {
 			}
 		default:
 			if n.image != "" {
-				data, err := readDMGNode(m, n)
+				data, err := readArchiveNode(m, n)
 				if err != nil {
 					return err
 				}
@@ -935,7 +955,7 @@ func (m *manifest) bundles() ([]Bundle, error) {
 			real := ""
 			if n.image != "" {
 				plist := pathJoinVol(n.inner, sub, "Info.plist")
-				data, readErr := readDMGNode(m, node{image: n.image, inner: plist})
+				data, readErr := readArchiveNode(m, node{image: n.image, inner: plist})
 				if readErr != nil {
 					continue
 				}

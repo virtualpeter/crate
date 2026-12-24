@@ -36,6 +36,14 @@ func VerifyCommand(args []string) error {
 		defer x.Close()
 		return x.Verify()
 	}
+	if _, _, ok := pkg.SplitAEA(args[0]); ok {
+		a, _, err := openAEAArgSpill(args[0], true)
+		if err != nil {
+			return err
+		}
+		defer a.Close()
+		return a.Verify()
+	}
 	image, _, err := openDMGArg(args[0])
 	if err != nil {
 		return err
@@ -59,6 +67,18 @@ func ListCommand(args []string) error {
 			root = "/" + strings.TrimPrefix(inner, "/")
 		}
 		return listXIP(x, root)
+	}
+	if _, _, ok := pkg.SplitAEA(args[0]); ok {
+		a, inner, err := openAEAArg(args[0])
+		if err != nil {
+			return err
+		}
+		defer a.Close()
+		root := "/"
+		if inner != "" {
+			root = "/" + strings.TrimPrefix(inner, "/")
+		}
+		return listAEA(a, root)
 	}
 	image, inner, err := openDMGArg(args[0])
 	if err != nil {
@@ -95,6 +115,22 @@ func ExtractCommand(args []string) error {
 			dest = args[1]
 		}
 		return extractXIP(x, inner, dest)
+	}
+	if _, _, ok := pkg.SplitAEA(args[0]); ok {
+		a, inner, err := openAEAArgSpill(args[0], true)
+		if err != nil {
+			return err
+		}
+		defer a.Close()
+		inner, err = aeaInnerApp(a, args[0], inner)
+		if err != nil {
+			return err
+		}
+		dest := "."
+		if len(args) == 2 {
+			dest = args[1]
+		}
+		return extractAEA(a, inner, dest)
 	}
 	image, inner, err := openDMGArg(args[0])
 	if err != nil {

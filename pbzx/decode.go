@@ -95,6 +95,11 @@ func readVLI(b []byte) (v uint64, n int, err error) {
 	return 0, 0, errors.New("bad VLI")
 }
 
+// DecodeXZ expands a single-stream, single-block .xz file with no check.
+func DecodeXZ(b []byte) ([]byte, error) {
+	return decodeXZ(b)
+}
+
 // decodeXZ decodes a single-stream, single-block .xz file with no check.
 func decodeXZ(b []byte) (out []byte, err error) {
 	defer func() {

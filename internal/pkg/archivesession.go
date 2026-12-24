@@ -5,16 +5,18 @@ import (
 	"time"
 )
 
-// ArchiveSession holds opened disk images and XIP archives for one command.
-// crate build uses it so Info.plist lookup and packaging share one decode.
+// ArchiveSession holds opened disk images, XIP archives and AEA archives
+// for one command. crate build uses it so Info.plist lookup and packaging
+// share one decode.
 type ArchiveSession struct {
 	dmgs *dmgCache
 	xips *xipCache
+	aeas *aeaCache
 }
 
 // NewArchiveSession returns an empty session. Close releases every archive.
 func NewArchiveSession() *ArchiveSession {
-	return &ArchiveSession{dmgs: newDMGCache(), xips: newXIPCache()}
+	return &ArchiveSession{dmgs: newDMGCache(), xips: newXIPCache(), aeas: newAEACache()}
 }
 
 // Close releases every archive opened through the session.
@@ -24,6 +26,7 @@ func (s *ArchiveSession) Close() {
 	}
 	s.dmgs.close()
 	s.xips.close()
+	s.aeas.close()
 }
 
 // ParseInfoPlist reads Contents/Info.plist, reusing an archive already opened

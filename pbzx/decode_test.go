@@ -45,6 +45,26 @@ func TestScanChunks(t *testing.T) {
 	}
 }
 
+func TestDecodeXZ(t *testing.T) {
+	data := textLike(8<<10+17, 3)
+	packed := compress(t, data, Options{ChunkSize: 16 << 10, Workers: 1})
+	_, chunks, err := ScanChunks(bytes.NewReader(packed), int64(len(packed)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(chunks) != 1 || chunks[0].Stored == chunks[0].Uncompressed {
+		t.Fatalf("want one xz chunk, got %+v", chunks)
+	}
+	stored := packed[chunks[0].Offset : chunks[0].Offset+int64(chunks[0].Stored)]
+	got, err := DecodeXZ(stored)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, data) {
+		t.Fatalf("DecodeXZ decoded %d bytes, want %d", len(got), len(data))
+	}
+}
+
 func TestReaderRejects(t *testing.T) {
 	if _, err := NewReader(bytes.NewReader([]byte("nope"))); err == nil {
 		t.Fatal("accepted a short header")

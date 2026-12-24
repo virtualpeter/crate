@@ -82,6 +82,10 @@ func readNodeAttrs(n node) (map[string][]byte, error) {
 			attrs, err := xipXattrs(n)
 			return dropSkippedXattrs(attrs), err
 		}
+		if _, _, ok := SplitAEA(n.image); ok {
+			attrs, err := aeaXattrs(n)
+			return dropSkippedXattrs(attrs), err
+		}
 		attrs, err := dmgXattrs(n)
 		return dropSkippedXattrs(attrs), err
 	}

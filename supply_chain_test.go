@@ -7,15 +7,15 @@ package main_test
 // path. These tests pin down the properties that make that class of attack
 // visible in this repository:
 //
-//   - Library modules (c1p0, gobom, koly, pbzx, xardoz) import only the standard
-//     library packages listed below. Adding an import is a deliberate,
-//     reviewed change to this file.
+//   - Library modules (aea, c1p0, gobom, koly, pbzx, xardoz) import only the
+//     standard library packages listed below. Adding an import is a
+//     deliberate, reviewed change to this file. aea may also import pbzx.
 //   - Library modules have no dependencies (no require/replace in go.mod)
-//     and no go.sum.
+//     and no go.sum, except aea which replaces the sibling pbzx module.
 //   - Library code contains no cgo, no unsafe, no assembly, no init()
 //     functions, and no //go:linkname, //go:generate or //go:embed
 //     directives, so nothing runs or links in that is not plain Go source.
-//   - The main module depends only on the standard library and the five
+//   - The main module depends only on the standard library and the six
 //     sibling modules, and uses unsafe only in the listed syscall shims.
 //   - Every file in the repository is UTF-8 text with no NUL bytes and no
 //     invisible bidirectional or zero-width characters ("Trojan Source"),
@@ -40,6 +40,11 @@ import (
 // libraryImports is the complete set of packages each library module may
 // import from non-test files.
 var libraryImports = map[string][]string{
+	"aea": {"bytes", "crypto/ecdsa", "crypto/elliptic", "crypto/hkdf", "crypto/hmac",
+		"crypto/rand", "crypto/sha256", "crypto/x509", "crypto/x509/pkix",
+		"encoding/binary", "encoding/pem", "errors", "fmt", "io", "math/big",
+		"os", "path", "path/filepath", "sort", "strings", "sync", "syscall",
+		"time", "github.com/virtualpeter/pbzx"},
 	"c1p0": {"errors", "fmt", "io", "os", "path/filepath", "strconv", "strings", "syscall"},
 	"gobom": {"encoding/binary", "errors", "flag", "fmt", "io", "math", "os",
 		"path/filepath", "slices", "strings", "syscall",
@@ -59,6 +64,7 @@ var libraryImports = map[string][]string{
 // siblingModules are the only non-standard-library modules the main module
 // may use.
 var siblingModules = []string{
+	"github.com/virtualpeter/aea",
 	"github.com/virtualpeter/c1p0",
 	"github.com/virtualpeter/gobom",
 	"github.com/virtualpeter/koly",
@@ -213,6 +219,14 @@ func TestLibraryModulesHaveNoDependencies(t *testing.T) {
 			}
 			switch fields[0] {
 			case "module", "go", "//":
+			case "require", "replace":
+				if mod != "aea" {
+					t.Errorf("%s/go.mod: unexpected directive %q", mod, line)
+					continue
+				}
+				if !strings.Contains(line, "github.com/virtualpeter/pbzx") {
+					t.Errorf("%s/go.mod: unexpected directive %q", mod, line)
+				}
 			default:
 				t.Errorf("%s/go.mod: unexpected directive %q", mod, line)
 			}
