@@ -7,6 +7,8 @@
 *.pkg
 *.dmg
 crate
+crate-linux-amd64
+crate-darwin-amd64
 
 # Test binary, built with `go test -c`
 *.test

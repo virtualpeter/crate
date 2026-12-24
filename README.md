@@ -402,6 +402,9 @@ See [backend selection](internal/pkg/BACKENDS.md) for defaults and options.
 ```
 crate/
 ├── main.go                    # CLI entry point
+├── crate.json                 # make package: install crate at /usr/local/bin/crate
+├── scripts/notarize.sh        # notarytool submit and staple
+├── scripts/release.sh         # gh release of the notarized pkg
 ├── docs/PKG_FORMAT.md         # Package format and compatibility checks
 ├── internal/
 │   ├── pkg/                   # Package building logic
@@ -454,6 +457,14 @@ crate/
 ```bash
 go build -o crate
 ```
+
+`make package` builds `crate`, then uses that binary and [`crate.json`](crate.json) to write a `.pkg` that installs `/usr/local/bin/crate`. The package version is the git tag or short commit id.
+
+On macOS, `make sign` rebuilds `crate` and signs it with the first Developer ID Application identity from `security find-identity`. `make signed-package` signs the binary, packages that signed binary, then signs the `.pkg` with the first Developer ID Installer identity. Override the identities with `CRATE_CODESIGN_IDENTITY` and `CRATE_PKG_SIGN_IDENTITY`.
+
+`make notarize` requires a clean git tree, then builds that signed package, submits it with `notarytool`, and staples the ticket. Set `CRATE_NOTARY_PROFILE` to a profile created with `xcrun notarytool store-credentials`; `BUDDY_NOTARY_PROFILE` is used when `CRATE_NOTARY_PROFILE` is unset. `CRATE_NOTARY_WAIT` bounds the wait (default `30m`). If Apple is still processing, finish later with `make staple` and do not rebuild first.
+
+`make crate-linux-amd64` cross-compiles a static Linux amd64 binary. `make release` requires a clean git tree and a `vX.X.X` tag on HEAD, builds that Linux binary, runs `make notarize`, then creates a GitHub release with `gh` that includes the macOS pkg and `crate-linux-amd64`. The tag must already exist on the remote (`--verify-tag`). Optional: `REPO=owner/name`, `DRAFT=1`, `DRY_RUN=1`.
 
 ### Run Tests
 

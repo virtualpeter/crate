@@ -1,0 +1,6 @@
+{
+  "$comment": "make package / make signed-package / make notarize  —  crate build --config crate.json",
+  "virtualpete.crate.cli": {
+    "binary": "/usr/local/bin/crate==crate"
+  }
+}
