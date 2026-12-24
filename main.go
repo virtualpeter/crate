@@ -9,8 +9,7 @@ import (
 )
 
 var (
-	version = "0.1.0"
-	name    = "crate"
+	name = "crate"
 )
 
 func main() {
@@ -49,7 +48,7 @@ func main() {
 	}
 
 	if showVersion {
-		fmt.Printf("%s version %s\n", name, version)
+		fmt.Printf("%s version %s\n", name, crateVersion())
 		os.Exit(0)
 	}
 

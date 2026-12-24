@@ -3,16 +3,20 @@
 # Binary name
 BINARY_NAME=crate
 
+# Tag when HEAD is tagged, otherwise the short commit id.
+VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null)
+LDFLAGS := $(if $(VERSION),-X main.version=$(VERSION),)
+
 # Build the binary (with dependency check)
 build: deps
 	@echo "Building $(BINARY_NAME)..."
-	@go build -o $(BINARY_NAME) .
+	@go build -ldflags "$(LDFLAGS)" -o $(BINARY_NAME) .
 	@echo "Build complete: $(BINARY_NAME)"
 
 # Build without dependency check (faster for development)
 build-fast:
 	@echo "Building $(BINARY_NAME) (skipping dependency checks)..."
-	@go build -o $(BINARY_NAME) .
+	@go build -ldflags "$(LDFLAGS)" -o $(BINARY_NAME) .
 	@echo "Build complete: $(BINARY_NAME)"
 
 # Dependent modules (using replace directives)
@@ -70,7 +74,7 @@ deps: deps-tidy
 # Install the binary to GOBIN or ~/go/bin
 install: build
 	@echo "Installing $(BINARY_NAME)..."
-	@go install .
+	@go install -ldflags "$(LDFLAGS)" .
 	@echo "Installation complete"
 
 # Run tests (with dependency tests)
@@ -159,17 +163,17 @@ lint:
 # Build for different platforms
 build-linux:
 	@echo "Building for Linux..."
-	@GOOS=linux GOARCH=amd64 go build -o $(BINARY_NAME)-linux-amd64 .
+	@GOOS=linux GOARCH=amd64 go build -ldflags "$(LDFLAGS)" -o $(BINARY_NAME)-linux-amd64 .
 	@echo "Linux build complete: $(BINARY_NAME)-linux-amd64"
 
 build-darwin:
 	@echo "Building for macOS..."
-	@GOOS=darwin GOARCH=amd64 go build -o $(BINARY_NAME)-darwin-amd64 .
+	@GOOS=darwin GOARCH=amd64 go build -ldflags "$(LDFLAGS)" -o $(BINARY_NAME)-darwin-amd64 .
 	@echo "macOS build complete: $(BINARY_NAME)-darwin-amd64"
 
 build-windows:
 	@echo "Building for Windows..."
-	@GOOS=windows GOARCH=amd64 go build -o $(BINARY_NAME)-windows-amd64.exe .
+	@GOOS=windows GOARCH=amd64 go build -ldflags "$(LDFLAGS)" -o $(BINARY_NAME)-windows-amd64.exe .
 	@echo "Windows build complete: $(BINARY_NAME)-windows-amd64.exe"
 
 # Build for all platforms

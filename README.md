@@ -314,7 +314,7 @@ crate build \
 ### Other Commands
 
 ```bash
-# Show version
+# Show version: git tag when HEAD is tagged, otherwise the short commit id
 crate --version
 
 # Show help
