@@ -28,6 +28,14 @@ func VerifyCommand(args []string) error {
 	if len(args) != 1 {
 		return fmt.Errorf("usage: crate verify Image.dmg")
 	}
+	if _, _, ok := pkg.SplitXIP(args[0]); ok {
+		x, _, err := openXIPArgSpill(args[0], true)
+		if err != nil {
+			return err
+		}
+		defer x.Close()
+		return x.Verify()
+	}
 	image, _, err := openDMGArg(args[0])
 	if err != nil {
 		return err
@@ -39,6 +47,18 @@ func VerifyCommand(args []string) error {
 func ListCommand(args []string) error {
 	if len(args) != 1 {
 		return fmt.Errorf("usage: crate ls Image.dmg[:path]")
+	}
+	if _, _, ok := pkg.SplitXIP(args[0]); ok {
+		x, inner, err := openXIPArg(args[0])
+		if err != nil {
+			return err
+		}
+		defer x.Close()
+		root := "/"
+		if inner != "" {
+			root = "/" + strings.TrimPrefix(inner, "/")
+		}
+		return listXIP(x, root)
 	}
 	image, inner, err := openDMGArg(args[0])
 	if err != nil {
@@ -59,6 +79,22 @@ func ListCommand(args []string) error {
 func ExtractCommand(args []string) error {
 	if len(args) < 1 || len(args) > 2 {
 		return fmt.Errorf("usage: crate extract Image.dmg[:path] [dest]")
+	}
+	if _, _, ok := pkg.SplitXIP(args[0]); ok {
+		x, inner, err := openXIPArgSpill(args[0], true)
+		if err != nil {
+			return err
+		}
+		defer x.Close()
+		inner, err = xipInnerApp(x, args[0], inner)
+		if err != nil {
+			return err
+		}
+		dest := "."
+		if len(args) == 2 {
+			dest = args[1]
+		}
+		return extractXIP(x, inner, dest)
 	}
 	image, inner, err := openDMGArg(args[0])
 	if err != nil {

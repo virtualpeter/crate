@@ -136,7 +136,9 @@ func BuildCommand(args []string) error {
 		}
 	}
 
-	jobs, err := planJobs(*configPath, *identifier, cli, packages, configBase, write.set)
+	sess := pkg.NewArchiveSession()
+	defer sess.Close()
+	jobs, err := planJobs(*configPath, *identifier, cli, packages, configBase, write.set, sess)
 	if err != nil {
 		return err
 	}
@@ -154,7 +156,7 @@ func BuildCommand(args []string) error {
 			return fmt.Errorf("packages %s and %s both write %s", prev, job.id, job.output)
 		}
 		seenOut[job.output] = job.id
-		if err := buildJob(job); err != nil {
+		if err := buildJob(job, sess); err != nil {
 			return err
 		}
 	}
@@ -169,14 +171,14 @@ type job struct {
 	configBase  string
 }
 
-func planJobs(configPath, identifier string, cli settings, packages []configPackage, configBase string, writing bool) ([]job, error) {
+func planJobs(configPath, identifier string, cli settings, packages []configPackage, configBase string, writing bool, sess *pkg.ArchiveSession) ([]job, error) {
 	if configPath == "" {
 		s := cli
-		id, err := resolveCLIID(identifier, s)
+		id, err := resolveCLIID(identifier, s, sess)
 		if err != nil {
 			return nil, err
 		}
-		j, err := finishJob(id, s, "", writing)
+		j, err := finishJob(id, s, "", writing, sess)
 		if err != nil {
 			return nil, err
 		}
@@ -216,7 +218,7 @@ func planJobs(configPath, identifier string, cli settings, packages []configPack
 		if err := applyPackageSettings(&s, resolved, overrides); err != nil {
 			return nil, err
 		}
-		j, err := finishJob(p.id, s, configBase, writing)
+		j, err := finishJob(p.id, s, configBase, writing, sess)
 		if err != nil {
 			return nil, err
 		}
@@ -342,16 +344,23 @@ func applyPackageSettings(s *settings, values map[string]any, overrides bool) er
 	return nil
 }
 
-func resolveCLIID(identifier string, s settings) (string, error) {
+func parseCLIAppInfo(s settings, sess *pkg.ArchiveSession) (pkg.BundleInfo, error) {
+	src, err := parseSourceItem(pkg.SourceApp, s.apps[0])
+	if err != nil {
+		return pkg.BundleInfo{}, err
+	}
+	if sess != nil {
+		return sess.ParseInfoPlist(src.Src)
+	}
+	return pkg.ParseInfoPlist(src.Src)
+}
+
+func resolveCLIID(identifier string, s settings, sess *pkg.ArchiveSession) (string, error) {
 	if identifier != "" {
 		return identifier, nil
 	}
 	if len(s.apps) == 1 && sourceCount(s) >= 1 {
-		src, err := parseSourceItem(pkg.SourceApp, s.apps[0])
-		if err != nil {
-			return "", err
-		}
-		info, err := pkg.ParseInfoPlist(src.Src)
+		info, err := parseCLIAppInfo(s, sess)
 		if err != nil {
 			return "", fmt.Errorf("failed to parse Info.plist: %w", err)
 		}
@@ -363,7 +372,7 @@ func resolveCLIID(identifier string, s settings) (string, error) {
 	return "", fmt.Errorf("--id is required (or use a single --app to auto-detect from Info.plist)")
 }
 
-func finishJob(id string, s settings, configBase string, writing bool) (job, error) {
+func finishJob(id string, s settings, configBase string, writing bool, sess *pkg.ArchiveSession) (job, error) {
 	if sourceCount(s) == 0 {
 		return job{}, fmt.Errorf("one of --app, --inputdir, --binary, or --file is required")
 	}
@@ -375,11 +384,7 @@ func finishJob(id string, s settings, configBase string, writing bool) (job, err
 	}
 	version := s.version
 	if !s.set["version"] && len(s.apps) == 1 {
-		src, err := parseSourceItem(pkg.SourceApp, s.apps[0])
-		if err != nil {
-			return job{}, err
-		}
-		info, err := pkg.ParseInfoPlist(src.Src)
+		info, err := parseCLIAppInfo(s, sess)
 		if err != nil {
 			return job{}, fmt.Errorf("failed to parse Info.plist: %w", err)
 		}
@@ -472,7 +477,7 @@ func compatBuild(sources []pkg.Source) bool {
 	return len(sources) == 1 && sources[0].Kind != pkg.SourceFile && sources[0].Dest == ""
 }
 
-func buildJob(j job) error {
+func buildJob(j job, sess *pkg.ArchiveSession) error {
 	s := j.settings
 	sources, err := resolvedSources(s)
 	if err != nil {
@@ -571,7 +576,11 @@ func buildJob(j job) error {
 	var stats pkg.BuildStats
 	config.Stats = &stats
 	fmt.Printf("Building package %s version %s...\n", j.id, s.version)
-	if err := pkg.Build(config); err != nil {
+	build := pkg.Build
+	if sess != nil {
+		build = sess.Build
+	}
+	if err := build(config); err != nil {
 		return fmt.Errorf("failed to build package: %w", err)
 	}
 	fmt.Printf("Package created successfully: %s\n", j.output)
@@ -714,7 +723,7 @@ func cloneSet(set map[string]bool) map[string]bool {
 }
 
 func appSource(path string) (string, error) {
-	if image, inner, ok := pkg.SplitDMG(path); ok {
+	if image, inner, ok := pkg.SplitArchive(path); ok {
 		abs, err := filepath.Abs(image)
 		if err != nil {
 			return "", fmt.Errorf("invalid --app path: %w", err)
@@ -728,7 +737,7 @@ func appSource(path string) (string, error) {
 }
 
 func absSource(path string) (string, error) {
-	if image, inner, ok := pkg.SplitDMG(path); ok {
+	if image, inner, ok := pkg.SplitArchive(path); ok {
 		abs, err := filepath.Abs(image)
 		if err != nil {
 			return "", err

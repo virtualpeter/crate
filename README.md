@@ -3,7 +3,7 @@
 Crate builds unsigned macOS component packages (`.pkg`) on Linux and macOS.
 The Linux path is pure Go. On macOS, Crate can also use the system `xar` and
 `mkbom` commands. Apple's `pkgbuild` is only used as a reference in tests.
-A vendor `.dmg` can be listed, extracted, or packaged without mounting.
+A vendor `.dmg` or Apple `.xip` can be listed, extracted, or packaged without mounting.
 
 ## Installation
 
@@ -33,9 +33,9 @@ GOOS=darwin GOARCH=amd64 go build -o crate-darwin-amd64
 
 ## Usage
 
-### Disk images
+### Disk images and XIP archives
 
-`crate ls`, `crate extract`, `crate version` and `crate verify` read a UDIF image in process.
+`crate ls`, `crate extract`, `crate version` and `crate verify` read a UDIF image or Apple `.xip` in process.
 `--app` and JSON `src` values accept the same paths:
 
 ```bash
@@ -46,10 +46,18 @@ crate extract GoogleChrome.dmg ./out
 crate extract "GoogleChrome.dmg:Google Chrome.app" "./Google Chrome.app"
 crate build --app GoogleChrome.dmg
 crate build --app "/Applications==GoogleChrome.dmg:Google Chrome.app"
+crate ls Xcode_27.xip
+crate version Xcode_27.xip
+crate extract Xcode_27.xip ./out
+crate build --app Xcode_27.xip
 ```
 
-`crate verify` decodes every mapped run, then walks each volume and reads
-directories, files, symlinks and xattrs.
+`crate verify` decodes every mapped DMG run, or every `.xip` pbzx chunk, then
+walks the tree and reads directories, files, symlinks and xattrs.
+
+`crate ls` indexes a `.xip` in process without writing the payload. `crate extract`,
+`crate verify` and `crate build` may spill the decoded `.xip` payload to a temp
+file and delete it on close.
 
 `crate extract` restores extended attributes that belong to the files, such as
 Finder info, resource forks and `com.apple.cs.*` code signatures. Host-only
@@ -57,7 +65,7 @@ metadata such as quarantine, provenance, MACL and download source is omitted.
 
 `crate version` prints `CFBundleShortVersionString` from the app's
 `Info.plist`. A bare image is accepted when the volume has exactly one
-`.app`; otherwise name the app as `Image.dmg:App.app`.
+`.app`; otherwise name the app as `Image.dmg:App.app` or `Archive.xip:App.app`.
 
 A bare image is valid for `--app` only when the volume has exactly one `.app`.
 `--id` and `--version` still come from that app's `Info.plist`. Relative image
@@ -82,7 +90,7 @@ crate build --app /Applications==./MyApp.app --inputdir /Library==./Library --fi
 ### Options
 
 - `--inputdir`: Directory whose contents are installed. Repeatable. `dest==src` installs those contents at `dest`.
-- `--app`: macOS bundle, installed by name. Repeatable. `dest==src` uses `dest` as the parent directory, or as the full bundle path when `dest` ends in `.app`. A lone `--app` defaults the identifier and version to `CFBundleIdentifier` and `CFBundleShortVersionString`. XML and binary plists are both supported. The source may be a `.dmg`, or `Image.dmg:App.app` when the volume holds more than one app.
+- `--app`: macOS bundle, installed by name. Repeatable. `dest==src` uses `dest` as the parent directory, or as the full bundle path when `dest` ends in `.app`. A lone `--app` defaults the identifier and version to `CFBundleIdentifier` and `CFBundleShortVersionString`. XML and binary plists are both supported. The source may be a `.dmg` or `.xip`, or `Image.dmg:App.app` / `Archive.xip:App.app` when the archive holds more than one app.
 - `--binary`: Single regular file. Repeatable. `dest==src` installs the file at `dest`; a trailing slash on `dest` keeps the source filename. Set executable permissions before packaging.
 - `--file`: Regular file or symlink as `dest==src`. Repeatable. A trailing slash on `dest` keeps the source filename.
 - `--binary-path`: Install path for a single bare `--binary` (relative to `--location`). Default: binary filename
@@ -326,7 +334,7 @@ byte layouts, a worked example and how to diagnose Installer read errors.
 Crate uses five local Go modules: [c1p0](c1p0/README.md) for CPIO payloads,
 [gobom](gobom/README.md) for bills of materials, [koly](koly/README.md) for
 UDIF, HFS+ and APFS disk images, [pbzx](pbzx/README.md) for pbzx payload
-compression and [xardoz](xardoz/README.md) for XAR containers.
+compression and [xardoz](xardoz/README.md) for XAR containers, including `.xip`.
 Keep all five directories beside the root `go.mod`. These Go writers are
 the default on every platform, so a Mac build uses the same code as Linux.
 To use Apple's `xar` and `mkbom` instead, select them explicitly:
@@ -361,7 +369,7 @@ crate/
 │   │   └── BACKENDS.md       # Backend selection documentation
 │   └── cmd/
 │       ├── build.go          # Build command handler
-│       ├── dmg.go            # List, extract, version and verify disk images
+│       ├── dmg.go            # List, extract, version and verify disk images and .xip archives
 │       ├── stats.go          # End-of-build statistics
 │       └── manifest.go       # JSON build manifest (--config)
 ├── c1p0/                      # Installer-only odc CPIO writer

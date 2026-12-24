@@ -41,13 +41,20 @@ func AppVersion(appPath string) (string, error) {
 
 // ParseInfoPlist reads Contents/Info.plist from an app bundle.
 func ParseInfoPlist(appPath string) (BundleInfo, error) {
-	if resolved, err := resolveAppSource(appPath); err != nil {
+	return parseInfoPlist(appPath, nil)
+}
+
+func parseInfoPlist(appPath string, sess *ArchiveSession) (BundleInfo, error) {
+	if image, inner, ok := SplitXIP(appPath); ok {
+		return parseXIPInfoPlist(image, inner, sess)
+	}
+	if resolved, err := resolveAppSourceSession(appPath, sess); err != nil {
 		return BundleInfo{}, err
 	} else {
 		appPath = resolved
 	}
 	if image, inner, ok := SplitDMG(appPath); ok {
-		return parseDMGInfoPlist(image, inner)
+		return parseDMGInfoPlist(image, inner, sess)
 	}
 	info, err := readInfoPlist(filepath.Join(appPath, "Contents", "Info.plist"))
 	if errors.Is(err, os.ErrNotExist) {
@@ -80,9 +87,51 @@ func PackageVersion(shortVersion string) string {
 	return fmt.Sprintf("%d.%d.%d", n[0], n[1], n[2])
 }
 
-func parseDMGInfoPlist(image, inner string) (BundleInfo, error) {
+func parseXIPInfoPlist(archive, inner string, sess *ArchiveSession) (BundleInfo, error) {
+	var (
+		x   *XIP
+		err error
+	)
+	if sess != nil {
+		x, err = sess.xips.archive(archive)
+	} else {
+		x, err = OpenXIP(archive)
+		if err == nil {
+			defer x.Close()
+		}
+	}
+	if err != nil {
+		return BundleInfo{}, err
+	}
+	if inner == "" {
+		apps, err := x.Apps()
+		if err != nil {
+			return BundleInfo{}, err
+		}
+		switch len(apps) {
+		case 1:
+			inner = strings.TrimPrefix(apps[0], "/")
+		case 0:
+			return BundleInfo{}, fmt.Errorf("%s: no .app bundle found", archive)
+		default:
+			return BundleInfo{}, fmt.Errorf("%s contains several apps: %s", archive, strings.Join(apps, ", "))
+		}
+	}
+	plist := path.Join("/"+strings.TrimPrefix(inner, "/"), "Contents", "Info.plist")
+	data, err := x.ReadFile(plist)
+	if err != nil {
+		return BundleInfo{}, fmt.Errorf("Info.plist not found in %s (is this a valid .app bundle?)", archive+":"+inner)
+	}
+	return parseInfoPlistBytes(plist, data)
+}
+
+func parseDMGInfoPlist(image, inner string, sess *ArchiveSession) (BundleInfo, error) {
 	cache := newDMGCache()
-	defer cache.close()
+	if sess != nil {
+		cache = sess.dmgs
+	} else {
+		defer cache.close()
+	}
 	vol, err := cache.volume(image)
 	if err != nil {
 		return BundleInfo{}, err

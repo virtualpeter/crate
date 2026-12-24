@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
-// Package c1p0 writes portable ASCII CPIO payloads for macOS Installer.
+// Package c1p0 reads and writes portable ASCII CPIO payloads for macOS
+// Installer and Apple .xip archives.
 package c1p0
 
 import (

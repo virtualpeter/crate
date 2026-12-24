@@ -55,6 +55,8 @@ type manifest struct {
 	sums      []uint32       // POSIX cksum of each regular file's first name
 	summed    []bool
 	dmgs      *dmgCache
+	xips      *xipCache
+	sess      *ArchiveSession
 }
 
 func (m *manifest) zeroRoot() bool {
@@ -102,10 +104,13 @@ func statNode(name, source string, info os.FileInfo) (node, error) {
 // walk adds src and everything below it as prefix. WalkDir visits names in
 // lexical order and reports each entry's lstat information once.
 func (m *manifest) walk(src, prefix string, filter bool) error {
-	if resolved, err := resolveAppSourceIfApp(src); err != nil {
+	if resolved, err := resolveAppSourceIfAppSession(src, m.sess); err != nil {
 		return err
 	} else {
 		src = resolved
+	}
+	if image, inner, ok := SplitXIP(src); ok {
+		return m.walkXIP(image, inner, prefix, filter)
 	}
 	if image, inner, ok := SplitDMG(src); ok {
 		return m.walkDMG(image, inner, prefix, filter)
@@ -160,9 +165,16 @@ func (m *manifest) walk(src, prefix string, filter bool) error {
 // scanDirectory describes a directory installed in place, like pkgbuild
 // --root. With filter, pkgbuild's default exclusions are skipped.
 func scanDirectory(src string, filter bool) (*manifest, error) {
-	m := &manifest{dmgs: newDMGCache()}
+	return scanDirectorySession(src, filter, nil)
+}
+
+func scanDirectorySession(src string, filter bool, sess *ArchiveSession) (*manifest, error) {
+	if sess == nil {
+		sess = NewArchiveSession()
+	}
+	m := &manifest{dmgs: sess.dmgs, xips: sess.xips, sess: sess}
 	clean := src
-	if _, _, ok := SplitDMG(src); !ok {
+	if _, _, ok := SplitArchive(src); !ok {
 		clean = filepath.Clean(src)
 	}
 	if err := m.walk(clean, ".", filter); err != nil {
@@ -175,13 +187,20 @@ func scanDirectory(src string, filter bool) (*manifest, error) {
 // --component. The synthetic root takes the parent directory's mode and
 // time. Bundles are not filtered.
 func scanBundle(bundle string) (*manifest, error) {
-	resolved, err := resolveAppSource(bundle)
+	return scanBundleSession(bundle, nil)
+}
+
+func scanBundleSession(bundle string, sess *ArchiveSession) (*manifest, error) {
+	if sess == nil {
+		sess = NewArchiveSession()
+	}
+	resolved, err := resolveAppSourceSession(bundle, sess)
 	if err != nil {
 		return nil, err
 	}
 	bundle = resolved
-	m := &manifest{component: true, dmgs: newDMGCache()}
-	if image, _, ok := SplitDMG(bundle); ok {
+	m := &manifest{component: true, dmgs: sess.dmgs, xips: sess.xips, sess: sess}
+	if image, _, ok := SplitArchive(bundle); ok {
 		st, err := os.Stat(image)
 		if err != nil {
 			return nil, err
@@ -271,13 +290,20 @@ func scanFile(src, rel string) (*manifest, error) {
 }
 
 func scanBundleAt(bundle, payload string) (*manifest, error) {
-	resolved, err := resolveAppSource(bundle)
+	return scanBundleAtSession(bundle, payload, nil)
+}
+
+func scanBundleAtSession(bundle, payload string, sess *ArchiveSession) (*manifest, error) {
+	if sess == nil {
+		sess = NewArchiveSession()
+	}
+	resolved, err := resolveAppSourceSession(bundle, sess)
 	if err != nil {
 		return nil, err
 	}
-	m := &manifest{dmgs: newDMGCache()}
+	m := &manifest{dmgs: sess.dmgs, xips: sess.xips, sess: sess}
 	clean := resolved
-	if _, _, ok := SplitDMG(resolved); !ok {
+	if _, _, ok := SplitArchive(resolved); !ok {
 		clean = filepath.Clean(resolved)
 	}
 	if err := m.walk(clean, payload, false); err != nil {
@@ -287,18 +313,22 @@ func scanBundleAt(bundle, payload string) (*manifest, error) {
 }
 
 func scanAssembled(sources []Source) (*manifest, error) {
-	resolved, err := resolveAssembled(sources)
+	return scanAssembledSession(sources, nil)
+}
+
+func scanAssembledSession(sources []Source, sess *ArchiveSession) (*manifest, error) {
+	if sess == nil {
+		sess = NewArchiveSession()
+	}
+	resolved, err := resolveAssembledSession(sources, sess)
 	if err != nil {
 		return nil, err
 	}
 	byName := make(map[string]node)
 	for i, s := range resolved {
-		part, err := scanSourceAt(s)
+		part, err := scanSourceAtSession(s, sess)
 		if err != nil {
 			return nil, err
-		}
-		if part.dmgs != nil {
-			part.dmgs.close()
 		}
 		for _, n := range part.nodes {
 			n.src = i
@@ -325,7 +355,7 @@ func scanAssembled(sources []Source) (*manifest, error) {
 		nodes[i].children = 0
 	}
 	regroupNodeLinks(nodes)
-	m := &manifest{assembled: true, dmgs: newDMGCache()}
+	m := &manifest{assembled: true, dmgs: sess.dmgs, xips: sess.xips, sess: sess}
 	for _, n := range nodes {
 		m.add(n)
 	}
@@ -333,10 +363,14 @@ func scanAssembled(sources []Source) (*manifest, error) {
 }
 
 func scanSourceAt(s Source) (*manifest, error) {
+	return scanSourceAtSession(s, nil)
+}
+
+func scanSourceAtSession(s Source, sess *ArchiveSession) (*manifest, error) {
 	switch s.Kind {
 	case SourceApp:
-		if _, _, ok := SplitDMG(s.Src); ok {
-			return scanBundleAt(s.Src, payloadName(s.Dest))
+		if _, _, ok := SplitArchive(s.Src); ok {
+			return scanBundleAtSession(s.Src, payloadName(s.Dest), sess)
 		}
 		info, err := os.Stat(s.Src)
 		if err != nil {
@@ -345,7 +379,7 @@ func scanSourceAt(s Source) (*manifest, error) {
 		if !info.IsDir() {
 			return nil, fmt.Errorf("%s: expected a bundle directory", s.Src)
 		}
-		return scanBundleAt(s.Src, payloadName(s.Dest))
+		return scanBundleAtSession(s.Src, payloadName(s.Dest), sess)
 	case SourceInputDir:
 		info, err := os.Stat(s.Src)
 		if err != nil {
@@ -354,7 +388,7 @@ func scanSourceAt(s Source) (*manifest, error) {
 		if !info.IsDir() {
 			return nil, fmt.Errorf("%s: expected a directory", s.Src)
 		}
-		part, err := scanDirectory(s.Src, true)
+		part, err := scanDirectorySession(s.Src, true, sess)
 		if err != nil {
 			return nil, err
 		}
@@ -614,12 +648,10 @@ func (m *manifest) open(i, owner int, sum bool) (io.ReadCloser, error) {
 		return io.NopCloser(bytes.NewReader(n.data)), nil
 	}
 	if n.image != "" {
-		if m.dmgs != nil {
-			if err := m.dmgs.unchanged(n.image); err != nil {
-				return nil, err
-			}
+		if err := unchangedArchive(m, n.image); err != nil {
+			return nil, err
 		}
-		data, err := readDMGNode(m, *n)
+		data, err := readArchiveNode(m, *n)
 		if err != nil {
 			return nil, err
 		}
@@ -675,6 +707,33 @@ type dmgFile struct {
 	sum   *gobom.Cksum
 }
 
+func unchangedArchive(m *manifest, image string) error {
+	if _, _, ok := SplitXIP(image); ok {
+		if m.xips != nil {
+			return m.xips.unchanged(image)
+		}
+		return nil
+	}
+	if m.dmgs != nil {
+		return m.dmgs.unchanged(image)
+	}
+	return nil
+}
+
+func readArchiveNode(m *manifest, n node) ([]byte, error) {
+	if _, _, ok := SplitXIP(n.image); ok {
+		if m.xips != nil {
+			x, err := m.xips.archive(n.image)
+			if err != nil {
+				return nil, err
+			}
+			return x.ReadFile(n.inner)
+		}
+		return readXIPFile(n)
+	}
+	return readDMGNode(m, n)
+}
+
 func readDMGNode(m *manifest, n node) ([]byte, error) {
 	if m.dmgs != nil {
 		vol, err := m.dmgs.volume(n.image)
@@ -699,10 +758,8 @@ func (s *dmgFile) Read(p []byte) (int, error) {
 }
 
 func (s *dmgFile) Close() error {
-	if s.m.dmgs != nil {
-		if err := s.m.dmgs.unchanged(s.n.image); err != nil {
-			return err
-		}
+	if err := unchangedArchive(s.m, s.n.image); err != nil {
+		return err
 	}
 	if s.sum != nil {
 		s.m.sums[s.owner], s.m.summed[s.owner] = s.sum.Sum32(), true

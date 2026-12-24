@@ -1,7 +1,7 @@
-// Package pbzx writes Apple's pbzx payload container, the compressed payload
-// format of macOS installer packages built with pkgbuild --compression
-// latest. It includes the LZMA2 encoder it needs and has no dependencies
-// outside the Go standard library.
+// Package pbzx reads and writes Apple's pbzx payload container, the
+// compressed payload format of macOS installer packages built with
+// pkgbuild --compression latest. It includes the LZMA2 encoder and decoder
+// it needs and has no dependencies outside the Go standard library.
 //
 // The container is the magic "pbzx", the chunk size, and then for each chunk
 // its uncompressed size, its stored size and its data, all integers
@@ -11,13 +11,13 @@
 // Source files, in reading order:
 //
 //	pbzx.go       the container and the parallel Writer
+//	reader.go     sequential and random-access decoding
+//	decode.go     xz and LZMA2 expansion
 //	xz.go         the .xz file around each chunk
 //	lzma_enc.go   the LZMA model, symbol coding and LZMA2 framing
 //	optimum.go    the optimal parser, which chooses the symbols
 //	mf_bt4.go     the match finder, which proposes matches to the parser
 //	range_enc.go  the range coder and bit prices
-//
-// The package only encodes. The tests contain an independent decoder.
 package pbzx
 
 import (

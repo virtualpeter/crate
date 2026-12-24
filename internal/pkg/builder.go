@@ -94,9 +94,11 @@ func resolveCompression(config BuildConfig) (pbzx bool, minOS string, err error)
 // package. Sources must not change during the build; a file whose identity,
 // size or modification time changes is rejected.
 func Build(config BuildConfig) error {
+	sess := NewArchiveSession()
+	defer sess.Close()
 	start := time.Now()
 	var stats BuildStats
-	if err := build(config, &stats); err != nil {
+	if err := build(config, &stats, sess); err != nil {
 		return err
 	}
 	stats.Elapsed = time.Since(start)
@@ -109,7 +111,11 @@ func Build(config BuildConfig) error {
 	return nil
 }
 
-func build(config BuildConfig, stats *BuildStats) error {
+func build(config BuildConfig, stats *BuildStats, sess *ArchiveSession) error {
+	if sess == nil {
+		sess = NewArchiveSession()
+		defer sess.Close()
+	}
 	sources, compat, err := configSources(config)
 	if err != nil {
 		return err
@@ -128,22 +134,19 @@ func build(config BuildConfig, stats *BuildStats) error {
 		case SourceBinary:
 			m, err = scanBinary(sources[0].Src, config.BinaryPath)
 		case SourceApp:
-			m, err = scanBundle(sources[0].Src)
+			m, err = scanBundleSession(sources[0].Src, sess)
 		default:
-			m, err = scanDirectory(sources[0].Src, true)
+			m, err = scanDirectorySession(sources[0].Src, true, sess)
 		}
 	} else {
 		if config.BinaryPath != "" {
 			return fmt.Errorf("BinaryPath applies only to a single bare binary source")
 		}
 		config.InstallLocation = "/"
-		m, err = scanAssembled(sources)
+		m, err = scanAssembledSession(sources, sess)
 	}
 	if err != nil {
 		return fmt.Errorf("failed to read package contents: %w", err)
-	}
-	if m.dmgs != nil {
-		defer m.dmgs.close()
 	}
 	if err := m.applyMetadata(config, sources); err != nil {
 		return fmt.Errorf("failed to apply metadata: %w", err)

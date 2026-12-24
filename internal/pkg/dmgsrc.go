@@ -103,20 +103,18 @@ func (c *dmgCache) close() {
 }
 
 func resolveAppSource(src string) (string, error) {
-	image, inner, ok := SplitDMG(src)
+	return resolveAppSourceSession(src, nil)
+}
+
+func resolveAppSourceSession(src string, sess *ArchiveSession) (string, error) {
+	image, inner, ok := SplitArchive(src)
 	if !ok {
 		return src, nil
 	}
 	if inner != "" {
 		return src, nil
 	}
-	cache := newDMGCache()
-	defer cache.close()
-	vol, err := cache.volume(image)
-	if err != nil {
-		return "", err
-	}
-	apps, err := vol.Apps()
+	apps, err := archiveAppsSession(image, sess)
 	if err != nil {
 		return "", err
 	}
@@ -130,15 +128,52 @@ func resolveAppSource(src string) (string, error) {
 	}
 }
 
+func archiveApps(image string) ([]string, error) {
+	return archiveAppsSession(image, nil)
+}
+
+func archiveAppsSession(image string, sess *ArchiveSession) ([]string, error) {
+	if _, _, ok := SplitXIP(image); ok {
+		if sess != nil {
+			x, err := sess.xips.archive(image)
+			if err != nil {
+				return nil, err
+			}
+			return x.Apps()
+		}
+		x, err := OpenXIP(image)
+		if err != nil {
+			return nil, err
+		}
+		defer x.Close()
+		return x.Apps()
+	}
+	cache := newDMGCache()
+	if sess != nil {
+		cache = sess.dmgs
+	} else {
+		defer cache.close()
+	}
+	vol, err := cache.volume(image)
+	if err != nil {
+		return nil, err
+	}
+	return vol.Apps()
+}
+
 func resolveAppSourceIfApp(src string) (string, error) {
-	if _, _, ok := SplitDMG(src); !ok {
+	return resolveAppSourceIfAppSession(src, nil)
+}
+
+func resolveAppSourceIfAppSession(src string, sess *ArchiveSession) (string, error) {
+	if _, _, ok := SplitArchive(src); !ok {
 		return src, nil
 	}
-	return resolveAppSource(src)
+	return resolveAppSourceSession(src, sess)
 }
 
 func dmgBase(src string) string {
-	_, inner, ok := SplitDMG(src)
+	_, inner, ok := SplitArchive(src)
 	if !ok {
 		return filepath.Base(src)
 	}

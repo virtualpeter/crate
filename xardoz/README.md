@@ -1,8 +1,10 @@
 # xardoz
 
-`xardoz` writes the outer XAR container of an unsigned macOS Installer
-component package. It uses only the Go standard library and runs on Linux
-and macOS without cgo or native XAR tools.
+`xardoz` reads and writes XAR containers. The writer produces the outer
+archive of an unsigned macOS Installer component package. The reader opens
+a XAR, including Apple `.xip` files, and decodes stored, zlib and bzip2
+members. It uses only the Go standard library and runs on Linux and macOS
+without cgo or native XAR tools.
 
 ## Write a package
 

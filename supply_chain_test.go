@@ -40,19 +40,20 @@ import (
 // libraryImports is the complete set of packages each library module may
 // import from non-test files.
 var libraryImports = map[string][]string{
-	"c1p0": {"errors", "fmt", "io", "os", "path/filepath", "strings", "syscall"},
+	"c1p0": {"errors", "fmt", "io", "os", "path/filepath", "strconv", "strings", "syscall"},
 	"gobom": {"encoding/binary", "errors", "flag", "fmt", "io", "math", "os",
 		"path/filepath", "slices", "strings", "syscall",
 		"github.com/virtualpeter/gobom"},
-	"pbzx": {"encoding/binary", "fmt", "hash/crc32", "io", "math/bits",
-		"runtime", "sync"},
+	"pbzx": {"bytes", "encoding/binary", "errors", "fmt", "hash/crc32", "io",
+		"math/bits", "runtime", "sync"},
 	"koly": {"bytes", "compress/bzip2", "compress/zlib", "encoding/base64",
 		"encoding/binary", "encoding/xml", "fmt", "hash/crc32", "hash/crc64",
 		"io", "math/bits", "os", "path", "path/filepath", "sort", "strings",
 		"sync", "time", "unicode/utf16"},
-	"xardoz": {"bytes", "compress/zlib", "crypto/sha1", "encoding/binary",
-		"errors", "fmt", "hash", "hash/adler32", "io", "math", "os",
-		"path/filepath", "time"},
+	"xardoz": {"bytes", "compress/bzip2", "compress/zlib", "crypto/sha1",
+		"encoding/binary", "encoding/hex", "encoding/xml", "errors", "fmt",
+		"hash", "hash/adler32", "io", "math", "os", "path", "path/filepath",
+		"strings", "time"},
 }
 
 // siblingModules are the only non-standard-library modules the main module

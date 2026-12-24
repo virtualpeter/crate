@@ -81,13 +81,17 @@ func assembledSources(sources []Source) bool {
 }
 
 func resolveAssembled(sources []Source) ([]Source, error) {
+	return resolveAssembledSession(sources, nil)
+}
+
+func resolveAssembledSession(sources []Source, sess *ArchiveSession) ([]Source, error) {
 	out := make([]Source, len(sources))
 	for i, s := range sources {
 		if s.Src == "" {
 			return nil, fmt.Errorf("%s source is missing a path", s.Kind)
 		}
 		if s.Kind == SourceApp {
-			resolved, err := resolveAppSource(s.Src)
+			resolved, err := resolveAppSourceSession(s.Src, sess)
 			if err != nil {
 				return nil, err
 			}

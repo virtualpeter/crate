@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 
-// Package xardoz writes unsigned, flat XAR containers for macOS Installer.
+// Package xardoz reads and writes XAR containers. The writer produces
+// unsigned, flat archives for macOS Installer. The reader opens a XAR,
+// including Apple .xip archives, and decodes zlib, bzip2 and stored members.
 package xardoz
 
 import (

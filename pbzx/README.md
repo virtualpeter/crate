@@ -1,8 +1,8 @@
 # pbzx
 
-A pure-Go writer for Apple's `pbzx` payload container, the format
-`pkgbuild --compression latest` uses for macOS 10.10 and later. It has no
-dependencies and does not use cgo.
+A pure-Go reader and writer for Apple's `pbzx` payload container, the format
+`pkgbuild --compression latest` uses for macOS 10.10 and later, and the
+payload of Apple `.xip` archives. It has no dependencies and does not use cgo.
 
 ```go
 w, err := pbzx.NewWriter(out)
@@ -48,10 +48,11 @@ Collin's XZ Utils (0BSD), implemented from their format descriptions
 
 ## Verification
 
-The tests carry an independent LZMA2, `.xz` and `pbzx` decoder, so they run
-anywhere. They also compare with the system `xz` when it is present.
+The decoder is written from the format descriptions and shares no code with
+the encoder. Tests round-trip through that decoder, so they run anywhere.
+They also compare with the system `xz` when it is present.
 
-- Round trips through the test decoder cover empty, tiny, random, text-like,
+- Round trips through the decoder cover empty, tiny, random, text-like,
   binary-like and multi-chunk inputs, plus long repeats and matches that span
   the whole dictionary.
 - Unit tests check each building block on its own: the price table, the range
@@ -76,8 +77,9 @@ make fuzz      # 60 s of round-trip fuzzing
 After the 2024 `xz-utils` backdoor, a compression library deserves a careful
 reading rather than trust. This module is written to make that reading short:
 
-- No dependencies beyond the standard library: `encoding/binary`, `fmt`,
-  `hash/crc32`, `io`, `math/bits`, `runtime` and `sync`. No cgo, no `unsafe`,
+- No dependencies beyond the standard library: `bytes`, `encoding/binary`,
+  `errors`, `fmt`, `hash/crc32`, `io`, `math/bits`, `runtime` and `sync`.
+  No cgo, no `unsafe`,
   no assembly, no `init` functions, no `go:generate`, `go:embed` or
   `go:linkname`.
 - The only I/O is writes to the `io.Writer` you pass in. The library opens no
@@ -94,9 +96,11 @@ Suggested reading order, about 2,300 lines in total:
 | File | Contents |
 | --- | --- |
 | `pbzx.go` | container format, the parallel Writer and its error contract |
+| `reader.go` | sequential and random-access decoding |
+| `decode.go` | xz and LZMA2 expansion |
 | `xz.go` | `.xz` stream, block and index framing |
 | `lzma_enc.go` | LZMA2 chunking and the LZMA symbol encoder |
 | `range_enc.go` | range coder and price table |
 | `mf_bt4.go` | binary-tree match finder |
 | `optimum.go` | optimal parser |
-| `decode_test.go` | the independent decoder the tests check against |
+| `decode_test.go` | reader round-trip tests |

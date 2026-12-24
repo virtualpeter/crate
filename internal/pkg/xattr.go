@@ -78,6 +78,10 @@ func readNodeAttrs(n node) (map[string][]byte, error) {
 		return dropSkippedXattrs(cloneAttrs(n.xattrs)), nil
 	}
 	if n.image != "" {
+		if _, _, ok := SplitXIP(n.image); ok {
+			attrs, err := xipXattrs(n)
+			return dropSkippedXattrs(attrs), err
+		}
 		attrs, err := dmgXattrs(n)
 		return dropSkippedXattrs(attrs), err
 	}
