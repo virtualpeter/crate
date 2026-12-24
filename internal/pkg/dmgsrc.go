@@ -115,6 +115,12 @@ func resolveAppSource(src string) (string, error) {
 	return resolveAppSourceSession(src, nil)
 }
 
+// ResolvePayload resolves a bare archive to its sole .app, or to its sole
+// .pkg when a disk image has no app.
+func ResolvePayload(src string) (string, error) {
+	return resolvePayloadSourceSession(src, nil)
+}
+
 func resolveAppSourceSession(src string, sess *ArchiveSession) (string, error) {
 	if sess != nil {
 		resolved, err := sess.Resolve(src)
@@ -144,6 +150,67 @@ func resolveAppSourceSession(src string, sess *ArchiveSession) (string, error) {
 	default:
 		return "", fmt.Errorf("%s contains several apps: %s", image, strings.Join(apps, ", "))
 	}
+}
+
+// resolvePayloadSourceSession resolves a bare archive to its sole .app, or
+// to its sole .pkg when a disk image has no app.
+func resolvePayloadSourceSession(src string, sess *ArchiveSession) (string, error) {
+	if sess != nil {
+		resolved, err := sess.Resolve(src)
+		if err != nil {
+			return "", err
+		}
+		src = resolved
+	} else if IsRemote(src) {
+		return "", fmt.Errorf("%s: URL source needs an open session", src)
+	}
+	image, inner, ok := SplitArchive(src)
+	if !ok {
+		return src, nil
+	}
+	if inner != "" {
+		return src, nil
+	}
+	apps, err := archiveAppsSession(image, sess)
+	if err != nil {
+		return "", err
+	}
+	switch len(apps) {
+	case 1:
+		return image + ":" + strings.TrimPrefix(apps[0], "/"), nil
+	case 0:
+		if _, _, dmg := SplitDMG(image); !dmg {
+			return "", fmt.Errorf("%s: no .app bundle found", image)
+		}
+		pkgs, err := archivePkgsSession(image, sess)
+		if err != nil {
+			return "", err
+		}
+		switch len(pkgs) {
+		case 1:
+			return image + ":" + strings.TrimPrefix(pkgs[0], "/"), nil
+		case 0:
+			return "", fmt.Errorf("%s: no .app bundle or .pkg found", image)
+		default:
+			return "", fmt.Errorf("%s contains several pkgs: %s", image, strings.Join(pkgs, ", "))
+		}
+	default:
+		return "", fmt.Errorf("%s contains several apps: %s", image, strings.Join(apps, ", "))
+	}
+}
+
+func archivePkgsSession(image string, sess *ArchiveSession) ([]string, error) {
+	cache := newDMGCache()
+	if sess != nil {
+		cache = sess.dmgs
+	} else {
+		defer cache.close()
+	}
+	vol, err := cache.volume(image)
+	if err != nil {
+		return nil, err
+	}
+	return vol.Pkgs()
 }
 
 func archiveApps(image string) ([]string, error) {

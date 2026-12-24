@@ -17,7 +17,7 @@ func VersionCommand(args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := needArgs("version Image.dmg[:App.app]", cli.args, 1, 1); err != nil {
+	if err := needArgs("version Image.dmg[:App.app|Name.pkg]", cli.args, 1, 1); err != nil {
 		return err
 	}
 	return withArchiveSession(cli, func(sess *pkg.ArchiveSession) error {
@@ -25,7 +25,7 @@ func VersionCommand(args []string) error {
 		if err != nil {
 			return err
 		}
-		ver, err := pkg.AppVersion(local)
+		ver, err := sess.SourceVersion(local)
 		if err != nil {
 			return err
 		}
@@ -190,17 +190,13 @@ func extractResolved(sess *pkg.ArchiveSession, args []string) error {
 		return err
 	}
 	if inner == "" {
-		apps, err := vol.Apps()
+		resolved, err := sess.ResolvePayload(args[0])
 		if err != nil {
 			return err
 		}
-		switch len(apps) {
-		case 1:
-			inner = strings.TrimPrefix(apps[0], "/")
-		case 0:
-			return fmt.Errorf("%s: no .app bundle found", args[0])
-		default:
-			return fmt.Errorf("%s contains several apps: %s", args[0], strings.Join(apps, ", "))
+		_, inner, _ = pkg.SplitDMG(resolved)
+		if inner == "" {
+			return fmt.Errorf("%s: no .app bundle or .pkg found", args[0])
 		}
 	}
 	dest := "."
@@ -212,6 +208,10 @@ func extractResolved(sess *pkg.ArchiveSession, args []string) error {
 		return err
 	}
 	if info.IsDir() && filepath.Base(dest) != info.Name {
+		if st, err := os.Stat(dest); err == nil && st.IsDir() {
+			dest = filepath.Join(dest, info.Name)
+		}
+	} else if !info.IsDir() {
 		if st, err := os.Stat(dest); err == nil && st.IsDir() {
 			dest = filepath.Join(dest, info.Name)
 		}
@@ -262,6 +262,17 @@ func listVolume(vol *koly.Volume, root string) error {
 				}
 			}
 		}
+		if strings.HasSuffix(info.Name, ".pkg") && !info.IsDir() {
+			label += "  [pkg]"
+			if id, ver := pkgMeta(vol, p); id != "" || ver != "" {
+				if id != "" {
+					label += " " + id
+				}
+				if ver != "" {
+					label += " " + ver
+				}
+			}
+		}
 		fmt.Println(label)
 		if !info.IsDir() {
 			return nil
@@ -282,6 +293,18 @@ func listVolume(vol *koly.Volume, root string) error {
 		return nil
 	}
 	return walk(root)
+}
+
+func pkgMeta(vol *koly.Volume, name string) (string, string) {
+	data, err := vol.ReadFile(name)
+	if err != nil {
+		return "", ""
+	}
+	meta, err := pkg.ParsePackageMetaBytes(data)
+	if err != nil {
+		return "", ""
+	}
+	return meta.Identifier, meta.Version
 }
 
 func appMeta(vol *koly.Volume, app string) (string, string) {

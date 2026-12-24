@@ -75,8 +75,9 @@ func (img *Image) Volumes() ([]*Volume, error) {
 	return out, nil
 }
 
-// Volume returns the packaging volume: the sole HFS/APFS volume, or the
-// one that holds .app bundles when several volumes are present.
+// Volume returns the packaging volume: the sole HFS/APFS volume, the one
+// that holds .app bundles when several volumes are present, or the one
+// that holds .pkg installers when no volume has an app.
 func (img *Image) Volume() (*Volume, error) {
 	vols, err := img.Volumes()
 	if err != nil {
@@ -98,14 +99,34 @@ func (img *Image) Volume() (*Volume, error) {
 	if len(withApps) == 1 {
 		return withApps[0], nil
 	}
-	if len(withApps) == 0 {
+	if len(withApps) > 1 {
+		names := make([]string, len(withApps))
+		for i, v := range withApps {
+			names[i] = v.name
+		}
+		return nil, fmt.Errorf("several volumes contain apps: %s", strings.Join(names, ", "))
+	}
+	var withPkgs []*Volume
+	for _, v := range vols {
+		pkgs, err := v.pkgs()
+		if err != nil {
+			return nil, err
+		}
+		if len(pkgs) > 0 {
+			withPkgs = append(withPkgs, v)
+		}
+	}
+	if len(withPkgs) == 1 {
+		return withPkgs[0], nil
+	}
+	if len(withPkgs) == 0 {
 		return vols[0], nil
 	}
-	names := make([]string, len(withApps))
-	for i, v := range withApps {
+	names := make([]string, len(withPkgs))
+	for i, v := range withPkgs {
 		names[i] = v.name
 	}
-	return nil, fmt.Errorf("several volumes contain apps: %s", strings.Join(names, ", "))
+	return nil, fmt.Errorf("several volumes contain pkgs: %s", strings.Join(names, ", "))
 }
 
 // VolumeNamed returns the volume with the given name.
@@ -271,6 +292,37 @@ func (v *Volume) apps() ([]string, error) {
 
 // Apps lists .app bundles on the volume.
 func (v *Volume) Apps() ([]string, error) { return v.apps() }
+
+func (v *Volume) pkgs() ([]string, error) {
+	var out []string
+	var walk func(string) error
+	walk = func(dir string) error {
+		entries, err := v.ReadDir(dir)
+		if err != nil {
+			return err
+		}
+		for _, e := range entries {
+			p := joinVol(dir, e.Name)
+			if e.IsDir() && strings.HasSuffix(e.Name, ".app") {
+				continue
+			}
+			if !e.IsDir() && e.Mode&os.ModeSymlink == 0 && strings.HasSuffix(e.Name, ".pkg") {
+				out = append(out, p)
+				continue
+			}
+			if e.IsDir() && e.Name != "Contents" {
+				if err := walk(p); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	return out, walk("/")
+}
+
+// Pkgs lists flat .pkg installer files on the volume.
+func (v *Volume) Pkgs() ([]string, error) { return v.pkgs() }
 
 func cleanVolPath(name string) string {
 	name = strings.ReplaceAll(name, "\\", "/")

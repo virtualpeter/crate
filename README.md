@@ -55,6 +55,10 @@ crate verify GoogleChrome.dmg
 crate extract GoogleChrome.dmg ./out
 crate extract "GoogleChrome.dmg:Google Chrome.app" "./Google Chrome.app"
 crate build --app GoogleChrome.dmg
+crate ls santa-2026.11.dmg
+crate version santa-2026.11.dmg
+crate extract santa-2026.11.dmg
+crate build --app santa-2026.11.dmg
 crate build --app "/Applications==GoogleChrome.dmg:Google Chrome.app"
 crate ls Xcode_27.xip
 crate version Xcode_27.xip
@@ -80,9 +84,15 @@ metadata such as quarantine, provenance, MACL and download source is omitted.
 `crate version` prints `CFBundleShortVersionString` from the app's
 `Info.plist`. A bare image is accepted when the volume has exactly one
 `.app`; otherwise name the app as `Image.dmg:App.app`, `Archive.xip:App.app` or `Archive.aea:App.app`.
+When a disk image has no `.app` and exactly one flat `.pkg`, `crate version`
+prints that installer's version, `crate extract` writes the `.pkg`, and
+`crate build --app` copies the vendor package through unchanged.
 
-A bare image is valid for `--app` only when the volume has exactly one `.app`.
-`--id` and `--version` still come from that app's `Info.plist`. Relative image
+A bare image is valid for `--app` when the volume has exactly one `.app`, or
+when it has no app and exactly one `.pkg`. `--id` and `--version` come from
+that app's `Info.plist`, or from the vendor package metadata. A copied vendor
+package keeps its original filename unless `--output` is set. Rebuild flags
+such as `--scripts` and `--compression` are refused for that copy. Relative image
 paths in a JSON manifest resolve from the manifest directory. Encrypted images
 are refused.
 
@@ -104,7 +114,7 @@ crate build --app /Applications==./MyApp.app --inputdir /Library==./Library --fi
 ### Options
 
 - `--inputdir`: Directory whose contents are installed. Repeatable. `dest==src` installs those contents at `dest`.
-- `--app`: macOS bundle, installed by name. Repeatable. `dest==src` uses `dest` as the parent directory, or as the full bundle path when `dest` ends in `.app`. A lone `--app` defaults the identifier and version to `CFBundleIdentifier` and `CFBundleShortVersionString`. XML and binary plists are both supported. The source may be a `.dmg`, `.xip` or `.aea`, or `Image.dmg:App.app` / `Archive.xip:App.app` / `Archive.aea:App.app` when the archive holds more than one app.
+- `--app`: macOS bundle, installed by name. Repeatable. `dest==src` uses `dest` as the parent directory, or as the full bundle path when `dest` ends in `.app`. A lone `--app` defaults the identifier and version to `CFBundleIdentifier` and `CFBundleShortVersionString`. XML and binary plists are both supported. The source may be a `.dmg`, `.xip` or `.aea`, or `Image.dmg:App.app` / `Archive.xip:App.app` / `Archive.aea:App.app` when the archive holds more than one app. A `.dmg` that contains no app and one `.pkg` is copied through as that vendor installer.
 - `--binary`: Single regular file. Repeatable. `dest==src` installs the file at `dest`; a trailing slash on `dest` keeps the source filename. Set executable permissions before packaging.
 - `--file`: Regular file or symlink as `dest==src`. Repeatable. A trailing slash on `dest` keeps the source filename.
 - `--binary-path`: Install path for a single bare `--binary` (relative to `--location`). Default: binary filename
@@ -384,6 +394,7 @@ crate/
 │   │   ├── packageinfo.go    # PackageInfo XML generation
 │   │   ├── bundles.go        # Bundle inference
 │   │   ├── infoplist.go      # XML and binary Info.plist reader
+│   │   ├── pkgmeta.go        # Vendor .pkg identifier and version
 │   │   └── BACKENDS.md       # Backend selection documentation
 │   └── cmd/
 │       ├── build.go          # Build command handler

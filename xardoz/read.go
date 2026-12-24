@@ -38,7 +38,8 @@ type File struct {
 
 // Archive is an opened XAR container.
 type Archive struct {
-	f     *os.File
+	r     io.ReaderAt
+	c     io.Closer
 	heap  int64
 	files []File
 	by    map[string]int
@@ -84,7 +85,7 @@ func Open(name string) (*Archive, error) {
 	if err != nil {
 		return nil, err
 	}
-	a, err := openFile(f)
+	a, err := openReaderAt(f, f)
 	if err != nil {
 		f.Close()
 		return nil, err
@@ -92,9 +93,17 @@ func Open(name string) (*Archive, error) {
 	return a, nil
 }
 
-func openFile(f *os.File) (*Archive, error) {
+// OpenReaderAt reads a XAR from r. Close is a no-op; the caller keeps r.
+func OpenReaderAt(r io.ReaderAt) (*Archive, error) {
+	if r == nil {
+		return nil, errors.New("xardoz: nil reader")
+	}
+	return openReaderAt(r, nil)
+}
+
+func openReaderAt(r io.ReaderAt, c io.Closer) (*Archive, error) {
 	var hdr [headerSize]byte
-	if _, err := io.ReadFull(f, hdr[:]); err != nil {
+	if err := readAt(r, 0, hdr[:]); err != nil {
 		return nil, fmt.Errorf("xardoz: header: %w", err)
 	}
 	if string(hdr[:4]) != "xar!" {
@@ -111,11 +120,8 @@ func openFile(f *os.File) (*Archive, error) {
 	if tocLen == 0 || tocUnc == 0 || tocLen > 64<<20 || tocUnc > 64<<20 {
 		return nil, errors.New("xardoz: table of contents is missing or too large")
 	}
-	if _, err := f.Seek(int64(size), io.SeekStart); err != nil {
-		return nil, err
-	}
 	compressed := make([]byte, tocLen)
-	if _, err := io.ReadFull(f, compressed); err != nil {
+	if err := readAt(r, int64(size), compressed); err != nil {
 		return nil, fmt.Errorf("xardoz: truncated table of contents: %w", err)
 	}
 	zr, err := zlib.NewReader(bytes.NewReader(compressed))
@@ -142,23 +148,28 @@ func openFile(f *os.File) (*Archive, error) {
 	}
 	toc := doc.TOC
 	if cksum != 0 {
-		if err := checkTOC(f, heap, compressed, cksum, toc); err != nil {
+		if err := checkTOC(r, heap, compressed, cksum, toc); err != nil {
 			return nil, err
 		}
 	}
-	a := &Archive{f: f, heap: heap, by: map[string]int{}}
+	a := &Archive{r: r, c: c, heap: heap, by: map[string]int{}}
 	if err := a.addFiles("", toc.Files); err != nil {
 		return nil, err
 	}
 	return a, nil
 }
 
-func checkTOC(f *os.File, heap int64, compressed []byte, alg uint32, toc tocXML) error {
+func readAt(r io.ReaderAt, off int64, buf []byte) error {
+	_, err := io.ReadFull(io.NewSectionReader(r, off, int64(len(buf))), buf)
+	return err
+}
+
+func checkTOC(r io.ReaderAt, heap int64, compressed []byte, alg uint32, toc tocXML) error {
 	if toc.Checksum.Size <= 0 || toc.Checksum.Size > 64 {
 		return errors.New("xardoz: missing table of contents checksum")
 	}
 	sum := make([]byte, toc.Checksum.Size)
-	if _, err := f.ReadAt(sum, heap+toc.Checksum.Offset); err != nil {
+	if err := readAt(r, heap+toc.Checksum.Offset, sum); err != nil {
 		return fmt.Errorf("xardoz: table of contents checksum: %w", err)
 	}
 	var got []byte
@@ -216,13 +227,15 @@ func (a *Archive) addFiles(prefix string, files []tocFile) error {
 	return nil
 }
 
-// Close releases the archive file.
+// Close releases the archive file. Archives opened with OpenReaderAt
+// have no file to close.
 func (a *Archive) Close() error {
-	if a == nil || a.f == nil {
+	if a == nil || a.c == nil {
 		return nil
 	}
-	err := a.f.Close()
-	a.f = nil
+	err := a.c.Close()
+	a.c = nil
+	a.r = nil
 	return err
 }
 
@@ -259,7 +272,7 @@ func (a *Archive) Open(name string) (io.ReadCloser, error) {
 	if !ok {
 		return nil, fmt.Errorf("xardoz: %s not found", name)
 	}
-	stored := io.NewSectionReader(a.f, a.heap+file.Offset, file.Length)
+	stored := io.NewSectionReader(a.r, a.heap+file.Offset, file.Length)
 	return newMemberReader(file, stored)
 }
 
@@ -273,7 +286,7 @@ func (a *Archive) StoredReaderAt(name string) (io.ReaderAt, int64, error) {
 	if file.Encoding != encodingOctet {
 		return nil, 0, fmt.Errorf("xardoz: %s is encoded as %s", name, file.Encoding)
 	}
-	return io.NewSectionReader(a.f, a.heap+file.Offset, file.Length), file.Length, nil
+	return io.NewSectionReader(a.r, a.heap+file.Offset, file.Length), file.Length, nil
 }
 
 type memberReader struct {

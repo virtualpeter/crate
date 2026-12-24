@@ -22,10 +22,42 @@ type BundleInfo struct {
 	Version      string // CFBundleVersion
 }
 
+// SourceVersion returns the app CFBundleShortVersionString, or the vendor
+// package version when src is a .pkg or a disk image that holds one.
+func SourceVersion(src string) (string, error) {
+	return sourceVersion(src, nil)
+}
+
+func sourceVersion(src string, sess *ArchiveSession) (string, error) {
+	if sess != nil {
+		resolved, err := sess.Resolve(src)
+		if err != nil {
+			return "", err
+		}
+		src = resolved
+	}
+	resolved, err := resolvePayloadSourceSession(src, sess)
+	if err != nil {
+		return "", err
+	}
+	if IsPkgSource(resolved) {
+		meta, err := readPackageMeta(resolved, sess)
+		if err != nil {
+			return "", err
+		}
+		return meta.Version, nil
+	}
+	return appVersion(resolved)
+}
+
 // AppVersion returns CFBundleShortVersionString from an app bundle, or from
 // the sole top-level app in a disk image. CFBundleVersion is used when the
 // short version is missing.
 func AppVersion(appPath string) (string, error) {
+	return appVersion(appPath)
+}
+
+func appVersion(appPath string) (string, error) {
 	info, err := ParseInfoPlist(appPath)
 	if err != nil {
 		return "", err

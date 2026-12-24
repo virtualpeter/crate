@@ -80,7 +80,8 @@ func (v *Volume) applyMeta(name, dest string, info Info) error {
 }
 
 // ExtractImage opens path and extracts name to dest. If name is empty,
-// the sole .app bundle is extracted.
+// the sole .app bundle is extracted, or the sole .pkg when the volume
+// has no app.
 func ExtractImage(imagePath, name, dest string) error {
 	img, err := Open(imagePath)
 	if err != nil {
@@ -97,10 +98,21 @@ func ExtractImage(imagePath, name, dest string) error {
 			return err
 		}
 		switch len(apps) {
-		case 0:
-			name = "/"
 		case 1:
 			name = apps[0]
+		case 0:
+			pkgs, err := vol.Pkgs()
+			if err != nil {
+				return err
+			}
+			switch len(pkgs) {
+			case 0:
+				name = "/"
+			case 1:
+				name = pkgs[0]
+			default:
+				return fmt.Errorf("%s contains several pkgs: %v", imagePath, pkgs)
+			}
 		default:
 			return fmt.Errorf("%s contains several apps: %v", imagePath, apps)
 		}
@@ -109,10 +121,12 @@ func ExtractImage(imagePath, name, dest string) error {
 	if err != nil {
 		return err
 	}
-	if info.IsDir() {
-		if filepath.Base(dest) != info.Name && info.Name != "/" {
+	if !info.IsDir() {
+		if st, err := os.Stat(dest); err == nil && st.IsDir() {
 			dest = filepath.Join(dest, info.Name)
 		}
+	} else if filepath.Base(dest) != info.Name && info.Name != "/" {
+		dest = filepath.Join(dest, info.Name)
 	}
 	return vol.Extract(name, dest)
 }

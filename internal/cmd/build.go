@@ -367,11 +367,54 @@ func parseCLIAppInfo(s settings, sess *pkg.ArchiveSession) (pkg.BundleInfo, erro
 	return pkg.ParseInfoPlist(src.Src)
 }
 
+func cliAppSrc(s settings) (pkg.Source, error) {
+	if len(s.apps) != 1 {
+		return pkg.Source{}, fmt.Errorf("single --app required")
+	}
+	return parseSourceItem(pkg.SourceApp, s.apps[0])
+}
+
+func resolveCLIPayload(s settings, sess *pkg.ArchiveSession) (string, bool, error) {
+	src, err := cliAppSrc(s)
+	if err != nil {
+		return "", false, err
+	}
+	resolved := src.Src
+	if sess != nil {
+		resolved, err = sess.ResolvePayload(src.Src)
+	} else {
+		resolved, err = pkg.ResolvePayload(src.Src)
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return resolved, pkg.IsPkgSource(resolved), nil
+}
+
 func resolveCLIID(identifier string, s settings, sess *pkg.ArchiveSession) (string, error) {
 	if identifier != "" {
 		return identifier, nil
 	}
 	if len(s.apps) == 1 && sourceCount(s) >= 1 {
+		resolved, isPkg, err := resolveCLIPayload(s, sess)
+		if err != nil {
+			return "", err
+		}
+		if isPkg {
+			var meta pkg.PackageMeta
+			if sess != nil {
+				meta, err = sess.ReadPackageMeta(resolved)
+			} else {
+				meta, err = pkg.ReadPackageMeta(resolved)
+			}
+			if err != nil {
+				return "", fmt.Errorf("failed to parse package metadata: %w", err)
+			}
+			if meta.Identifier == "" {
+				return "", fmt.Errorf("--id is required (or use a single --app to auto-detect from the package)")
+			}
+			return meta.Identifier, nil
+		}
 		info, err := parseCLIAppInfo(s, sess)
 		if err != nil {
 			return "", fmt.Errorf("failed to parse Info.plist: %w", err)
@@ -395,7 +438,34 @@ func finishJob(id string, s settings, configBase string, writing bool, sess *pkg
 		return job{}, err
 	}
 	version := s.version
-	if !s.set["version"] && len(s.apps) == 1 {
+	passthrough := false
+	var payload string
+	if len(s.apps) == 1 && sourceCount(s) == 1 {
+		resolved, isPkg, err := resolveCLIPayload(s, sess)
+		if err != nil {
+			return job{}, err
+		}
+		passthrough = isPkg
+		payload = resolved
+	}
+	if passthrough {
+		if err := rejectPassthrough(s); err != nil {
+			return job{}, err
+		}
+		if !s.set["version"] {
+			var meta pkg.PackageMeta
+			var err error
+			if sess != nil {
+				meta, err = sess.ReadPackageMeta(payload)
+			} else {
+				meta, err = pkg.ReadPackageMeta(payload)
+			}
+			if err != nil {
+				return job{}, fmt.Errorf("failed to parse package metadata: %w", err)
+			}
+			version = meta.Version
+		}
+	} else if !s.set["version"] && len(s.apps) == 1 {
 		info, err := parseCLIAppInfo(s, sess)
 		if err != nil {
 			return job{}, fmt.Errorf("failed to parse Info.plist: %w", err)
@@ -405,10 +475,14 @@ func finishJob(id string, s settings, configBase string, writing bool, sess *pkg
 	s.version = version
 	output := s.output
 	if output == "" {
-		if err := safeOutputName(id, version); err != nil {
-			return job{}, err
+		if passthrough {
+			output = pkg.PkgBase(payload)
+		} else {
+			if err := safeOutputName(id, version); err != nil {
+				return job{}, err
+			}
+			output = id + "-" + version + ".pkg"
 		}
-		output = id + "-" + version + ".pkg"
 		if configBase != "" {
 			output = filepath.Join(configBase, output)
 		}
@@ -489,8 +563,44 @@ func compatBuild(sources []pkg.Source) bool {
 	return len(sources) == 1 && sources[0].Kind != pkg.SourceFile && sources[0].Dest == ""
 }
 
+func rejectPassthrough(s settings) error {
+	if sourceCount(s) != 1 || len(s.apps) != 1 {
+		return fmt.Errorf("a vendor .pkg cannot be combined with other sources")
+	}
+	src, err := parseSourceItem(pkg.SourceApp, s.apps[0])
+	if err != nil {
+		return err
+	}
+	if src.Dest != "" {
+		return fmt.Errorf("a vendor .pkg cannot be installed with dest==src")
+	}
+	for _, name := range []string{"scripts", "compression", "location"} {
+		if s.set[name] {
+			return fmt.Errorf("--%s cannot be used when copying a vendor .pkg", name)
+		}
+	}
+	return nil
+}
+
 func buildJob(j job, sess *pkg.ArchiveSession) error {
 	s := j.settings
+	if len(s.apps) == 1 && sourceCount(s) == 1 {
+		resolved, isPkg, err := resolveCLIPayload(s, sess)
+		if err != nil {
+			return err
+		}
+		if isPkg {
+			if err := rejectPassthrough(s); err != nil {
+				return err
+			}
+			fmt.Printf("Copying package %s version %s...\n", j.id, s.version)
+			if err := pkg.CopyVendorPackage(resolved, j.output, sess); err != nil {
+				return fmt.Errorf("failed to copy package: %w", err)
+			}
+			fmt.Printf("Package created successfully: %s\n", j.output)
+			return nil
+		}
+	}
 	sources, err := resolvedSources(s)
 	if err != nil {
 		return err

@@ -291,6 +291,51 @@ func runCount(img *Image) int {
 	return n
 }
 
+func TestSamplePkgImage(t *testing.T) {
+	payload := bytes.Repeat([]byte("pkg-bytes-"), 500) // larger than one 4 KiB block
+	for _, fs := range []string{"hfs", "apfs"} {
+		path := filepath.Join(t.TempDir(), fs+".dmg")
+		if err := os.WriteFile(path, SamplePkgImage(fs, "Vendor.pkg", payload), 0644); err != nil {
+			t.Fatal(err)
+		}
+		img, err := Open(path)
+		if err != nil {
+			t.Fatalf("%s open: %v", fs, err)
+		}
+		vol, err := img.Volume()
+		if err != nil {
+			img.Close()
+			t.Fatalf("%s volume: %v", fs, err)
+		}
+		apps, err := vol.Apps()
+		if err != nil {
+			img.Close()
+			t.Fatal(err)
+		}
+		if len(apps) != 0 {
+			img.Close()
+			t.Fatalf("%s apps=%v", fs, apps)
+		}
+		pkgs, err := vol.Pkgs()
+		if err != nil {
+			img.Close()
+			t.Fatal(err)
+		}
+		if len(pkgs) != 1 || pkgs[0] != "/Vendor.pkg" {
+			img.Close()
+			t.Fatalf("%s pkgs=%v", fs, pkgs)
+		}
+		got, err := vol.ReadFile("/Vendor.pkg")
+		img.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, payload) {
+			t.Fatalf("%s pkg bytes %d want %d", fs, len(got), len(payload))
+		}
+	}
+}
+
 func chunkName(kind uint32) string {
 	switch kind {
 	case chunkRaw:

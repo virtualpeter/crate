@@ -5,6 +5,7 @@
 *.so
 *.dylib
 *.pkg
+*.dmg
 crate
 
 # Test binary, built with `go test -c`

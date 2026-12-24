@@ -43,6 +43,30 @@ func TestOpenPackage(t *testing.T) {
 	}
 }
 
+func TestOpenReaderAt(t *testing.T) {
+	dir, input := stage(t)
+	path := filepath.Join(t.TempDir(), "test.pkg")
+	if err := xardoz.Create(dir, path); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := xardoz.OpenReaderAt(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	got, err := a.ReadFile("PackageInfo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, input["PackageInfo"]) {
+		t.Fatalf("PackageInfo=%q", got)
+	}
+}
+
 func TestOpenRejects(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "bad.xar")
 	if err := os.WriteFile(path, []byte("not a xar"), 0644); err != nil {

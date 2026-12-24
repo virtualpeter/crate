@@ -140,6 +140,21 @@ func (s *ArchiveSession) ParseInfoPlist(appPath string) (BundleInfo, error) {
 	return parseInfoPlist(appPath, s)
 }
 
+// SourceVersion reads an app or vendor package version in this session.
+func (s *ArchiveSession) SourceVersion(src string) (string, error) {
+	return sourceVersion(src, s)
+}
+
+// ResolvePayload resolves a bare archive to its sole app or vendor pkg.
+func (s *ArchiveSession) ResolvePayload(src string) (string, error) {
+	return resolvePayloadSourceSession(src, s)
+}
+
+// ReadPackageMeta reads vendor package metadata in this session.
+func (s *ArchiveSession) ReadPackageMeta(src string) (PackageMeta, error) {
+	return readPackageMeta(src, s)
+}
+
 // Build creates a package, reusing archives already opened in this session.
 func (s *ArchiveSession) Build(config BuildConfig) error {
 	start := time.Now()

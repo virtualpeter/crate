@@ -31,7 +31,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "  build    Build a macOS .pkg installer file\n")
 		fmt.Fprintf(os.Stderr, "  ls       List files in a disk image, .xip or .aea archive\n")
 		fmt.Fprintf(os.Stderr, "  extract  Extract a path from a disk image, .xip or .aea archive\n")
-		fmt.Fprintf(os.Stderr, "  version  Print CFBundleShortVersionString from an app, disk image, .xip or .aea\n")
+		fmt.Fprintf(os.Stderr, "  version  Print the app or vendor package version from a disk image, .xip or .aea\n")
 		fmt.Fprintf(os.Stderr, "  verify   Check that a disk image, .xip or .aea archive is fully readable\n")
 		fmt.Fprintf(os.Stderr, "\nOptions:\n")
 		flag.PrintDefaults()
