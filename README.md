@@ -3,7 +3,7 @@
 Crate builds unsigned macOS component packages (`.pkg`) on Linux and macOS.
 The Linux path is pure Go. On macOS, Crate can also use the system `xar` and
 `mkbom` commands. Apple's `pkgbuild` is only used as a reference in tests.
-A vendor `.dmg`, Apple `.xip` or signed `.aea` can be listed, extracted, or packaged without mounting.
+A vendor `.dmg`, Apple `.xip` or signed `.aea` can be listed, extracted, or packaged without mounting. When a disk image already contains a finished `.pkg`, Crate copies that installer through unchanged.
 
 ## Installation
 
@@ -46,6 +46,7 @@ crate -trace build --app https://example.com/App.dmg
 crate build --app https://example.com/App.dmg --save
 crate ls https://example.com/App.dmg
 crate extract "https://example.com/App.dmg:App.app" ./out
+crate build --app https://github.com/northpolesec/santa/releases/download/2026.11/santa-2026.11.dmg --save
 ```
 
 ```bash
@@ -73,28 +74,34 @@ crate build --app Xcode_27.3.aea
 `crate verify` decodes every mapped DMG run, every `.xip` pbzx chunk, or every
 `.aea` segment, then walks the tree and reads directories, files, symlinks and xattrs.
 
-`crate ls` indexes a `.xip` or `.aea` in process without writing the payload. `crate extract`,
-`crate verify` and `crate build` may spill the decoded `.xip` or `.aea` payload to a temp
-file and delete it on close.
+`crate ls` indexes a `.xip` or `.aea` in process without writing the payload. On a disk
+image it marks `.app` bundles and flat `.pkg` installers, and prints the identifier and
+version when those can be read. `crate extract`, `crate verify` and `crate build` may
+spill the decoded `.xip` or `.aea` payload to a temp file and delete it on close.
 
 `crate extract` restores extended attributes that belong to the files, such as
 Finder info, resource forks and `com.apple.cs.*` code signatures. Host-only
 metadata such as quarantine, provenance, MACL and download source is omitted.
 
 `crate version` prints `CFBundleShortVersionString` from the app's
-`Info.plist`. A bare image is accepted when the volume has exactly one
-`.app`; otherwise name the app as `Image.dmg:App.app`, `Archive.xip:App.app` or `Archive.aea:App.app`.
-When a disk image has no `.app` and exactly one flat `.pkg`, `crate version`
-prints that installer's version, `crate extract` writes the `.pkg`, and
-`crate build --app` copies the vendor package through unchanged.
+`Info.plist`, or the vendor package version when the source is a `.pkg`.
+A bare image is accepted when the volume has exactly one `.app`. When the
+volume has no app and exactly one flat `.pkg`, the same commands use that
+installer: `crate version` prints its version, `crate extract` writes the
+`.pkg`, and `crate build --app` copies it through unchanged. Otherwise name
+the payload as `Image.dmg:App.app`, `Image.dmg:Name.pkg`, `Archive.xip:App.app`
+or `Archive.aea:App.app`. If a volume holds both an app and a `.pkg`, the app
+is used unless the `.pkg` is named.
 
-A bare image is valid for `--app` when the volume has exactly one `.app`, or
-when it has no app and exactly one `.pkg`. `--id` and `--version` come from
-that app's `Info.plist`, or from the vendor package metadata. A copied vendor
-package keeps its original filename unless `--output` is set. Rebuild flags
-such as `--scripts` and `--compression` are refused for that copy. Relative image
-paths in a JSON manifest resolve from the manifest directory. Encrypted images
-are refused.
+A copied vendor package keeps its original filename unless `--output` is set,
+and keeps the vendor signature, scripts and distribution layout. `--id` and
+`--version` still come from the app `Info.plist` or the package metadata, and
+may name a `--save` file; they are not written back into a copied installer.
+Rebuild flags such as `--scripts`, `--compression` and `--location`, extra
+sources, and `dest==src` are refused for that copy. Several apps or, when
+there is no app, several `.pkg` files are an error that lists the candidates.
+Relative image paths in a JSON manifest resolve from the manifest directory.
+Encrypted images are refused.
 
 ### Build Command
 
@@ -114,11 +121,11 @@ crate build --app /Applications==./MyApp.app --inputdir /Library==./Library --fi
 ### Options
 
 - `--inputdir`: Directory whose contents are installed. Repeatable. `dest==src` installs those contents at `dest`.
-- `--app`: macOS bundle, installed by name. Repeatable. `dest==src` uses `dest` as the parent directory, or as the full bundle path when `dest` ends in `.app`. A lone `--app` defaults the identifier and version to `CFBundleIdentifier` and `CFBundleShortVersionString`. XML and binary plists are both supported. The source may be a `.dmg`, `.xip` or `.aea`, or `Image.dmg:App.app` / `Archive.xip:App.app` / `Archive.aea:App.app` when the archive holds more than one app. A `.dmg` that contains no app and one `.pkg` is copied through as that vendor installer.
+- `--app`: macOS bundle, installed by name. Repeatable. `dest==src` uses `dest` as the parent directory, or as the full bundle path when `dest` ends in `.app`. A lone `--app` defaults the identifier and version to `CFBundleIdentifier` and `CFBundleShortVersionString`. XML and binary plists are both supported. The source may be a `.dmg`, `.xip` or `.aea`, or `Image.dmg:App.app` / `Archive.xip:App.app` / `Archive.aea:App.app` when the archive holds more than one app. A `.dmg` that contains no app and one `.pkg`, or `Image.dmg:Name.pkg`, is copied through as that vendor installer.
 - `--binary`: Single regular file. Repeatable. `dest==src` installs the file at `dest`; a trailing slash on `dest` keeps the source filename. Set executable permissions before packaging.
 - `--file`: Regular file or symlink as `dest==src`. Repeatable. A trailing slash on `dest` keeps the source filename.
 - `--binary-path`: Install path for a single bare `--binary` (relative to `--location`). Default: binary filename
-- `--output`: Output path for the `.pkg` file. Default: `{id}-{version}.pkg`
+- `--output`: Output path for the `.pkg` file. Default: `{id}-{version}.pkg`, or the vendor filename when copying a `.pkg` from a disk image.
 - `--id`: Package identifier (e.g., `com.example.app`). This is also the receipt name that `pkgutil --pkgs` lists after installation. With `--config`, `--id` selects that package from the manifest.
 - `--version`: Package version (default: `1.0.0`)
 - `--location`: Installation location for a single bare `--app`, `--inputdir` or `--binary` (default: `/Applications`, `/usr/local` or `/usr/local/bin`)
@@ -174,6 +181,9 @@ JSON `src` values use the same image syntax:
 ```json
 "app": { "src": "GoogleChrome.dmg:Google Chrome.app", "dest": "/Applications" }
 ```
+
+A lone `"app": "santa-2026.11.dmg"` copies the vendor `.pkg` when that image
+has no app.
 
 ### JSON manifest
 
@@ -293,6 +303,16 @@ crate build \
   --id com.example.myapp
 ```
 
+#### Copying a vendor package from a DMG
+
+```bash
+# santa-2026.11.dmg contains santa-2026.11.pkg and no app
+crate version santa-2026.11.dmg
+crate extract santa-2026.11.dmg
+crate build --app santa-2026.11.dmg
+crate build --app "santa-2026.11.dmg:santa-2026.11.pkg" --output santa.pkg
+```
+
 #### Packaging a Single Binary
 
 ```bash
@@ -353,6 +373,9 @@ staging directory unless the `mkbom` backend is selected. Chrome (2.3 GB,
 memory. Don't modify the source during a build: a file that changes is
 rejected.
 
+When `--app` resolves to a vendor `.pkg`, Crate writes that file as-is and
+does not rebuild Payload, Bom, PackageInfo or the XAR.
+
 See the [macOS package format reference](docs/PKG_FORMAT.md) for the
 byte layouts, a worked example and how to diagnose Installer read errors.
 
@@ -362,7 +385,7 @@ Crate uses six local Go modules: [aea](aea/README.md) for signed Apple
 Encrypted Archives, [c1p0](c1p0/README.md) for CPIO payloads,
 [gobom](gobom/README.md) for bills of materials, [koly](koly/README.md) for
 UDIF, HFS+ and APFS disk images, [pbzx](pbzx/README.md) for pbzx payload
-compression and [xardoz](xardoz/README.md) for XAR containers, including `.xip`.
+compression and [xardoz](xardoz/README.md) for XAR containers, including `.xip` and `.pkg`.
 Keep all six directories beside the root `go.mod`. These Go writers are
 the default on every platform, so a Mac build uses the same code as Linux.
 To use Apple's `xar` and `mkbom` instead, select them explicitly:
@@ -395,10 +418,17 @@ crate/
 │   │   ├── bundles.go        # Bundle inference
 │   │   ├── infoplist.go      # XML and binary Info.plist reader
 │   │   ├── pkgmeta.go        # Vendor .pkg identifier and version
+│   │   ├── passthrough.go    # Copy a vendor .pkg unchanged
+│   │   ├── fetch.go          # HTTP(S) archive download
+│   │   ├── url.go            # Remote archive path syntax
+│   │   ├── trace.go          # -trace fetch, open and build steps
 │   │   └── BACKENDS.md       # Backend selection documentation
 │   └── cmd/
 │       ├── build.go          # Build command handler
 │       ├── dmg.go            # List, extract, version and verify disk images, .xip and .aea archives
+│       ├── xip.go            # .xip listing, extract and metadata
+│       ├── aea.go            # .aea listing, extract and metadata
+│       ├── archiveflags.go   # --save and -trace for archive commands
 │       ├── stats.go          # End-of-build statistics
 │       └── manifest.go       # JSON build manifest (--config)
 ├── c1p0/                      # Installer-only odc CPIO writer
@@ -408,7 +438,7 @@ crate/
 ├── pbzx/                      # pbzx container and pure-Go LZMA2 encoder
 ├── compat_darwin_test.go      # Apple vs Crate integration tests
 ├── supply_chain_test.go       # Import allowlists and source hygiene policy
-├── xardoz/                    # Installer-only XAR writer
+├── xardoz/                    # XAR reader and installer writer
 ├── go.mod
 └── README.md
 ```
@@ -428,16 +458,16 @@ go build -o crate
 ### Run Tests
 
 ```bash
-make test               # all five modules; go test ./... alone skips nested modules
+make test               # nested modules and go test ./...; go test ./... alone skips nested modules
 make test-compat        # on macOS: Apple reference + four backend combinations
 make test-compat-linux  # also generate packages in an offline Linux container
 ```
 
 `go test .` at the root runs the supply-chain policy in
-`supply_chain_test.go`. It holds the library modules (c1p0, gobom, koly, pbzx,
+`supply_chain_test.go`. It holds the library modules (aea, c1p0, gobom, koly, pbzx,
 xardoz) to a fixed standard-library import allowlist with no dependencies,
 cgo, `unsafe`, assembly, `init` functions or `go:generate`/`go:embed`/`go:linkname`
-directives. It limits the main module to the standard library and those five
+directives. aea may also import pbzx. It limits the main module to the standard library and those six
 modules, with `unsafe` only in the xattr and symlink syscall files.
 URL fetches use `net/http` and `net/url` in the main module; the archive
 libraries stay offline. Tests may use `net/http/httptest`. It also
@@ -460,9 +490,9 @@ go run . build --inputdir ./testdata --output test.pkg --id com.example.test
 ## Limitations
 
 - **Payload**: Maximum file size is 8 GiB minus one byte. Devices, sockets and FIFOs are unsupported.
-- **Signing**: Packages are unsigned. Distribution signing (`productsign`) and notarization are separate steps.
+- **Signing**: Packages Crate builds are unsigned. Distribution signing (`productsign`) and notarization are separate steps. A vendor `.pkg` copied from a DMG keeps the vendor signature.
 - **Install Scripts**: `--scripts` archives the directory and records `preinstall` and `postinstall`. Bundle-specific component-plist scripts are not supported.
-- **Distribution Packages**: Crate builds component packages only. A nested `--config` writes one `.pkg` per id; it does not wrap them in a product archive.
+- **Distribution Packages**: Crate builds component packages only. A nested `--config` writes one `.pkg` per id; it does not wrap them in a product archive. A vendor distribution package already inside a DMG can be copied through as-is.
 - **Options**: No `--filter` or `--nopayload`. Bundle rules are flags rather than a `--component-plist`, and apply to every top-level bundle; per-bundle scripts and `BundlePreviousNames` are not supported. Compression is gzip or pbzx; Crate has no other formats such as LZFSE.
 - **Metadata**: The default owner is `root:wheel`. `--owner` and JSON `owner`, source objects and `metadata` rules can change owner, mode and xattrs. ACLs are not packaged. Extended attributes and resource forks are stored as AppleDouble sidecars unless `--no-xattrs` is set. Host-only attributes such as quarantine, provenance, MACL and download source are never packaged or restored. Linux builds can read `user.*` attributes only.
 - **Installation**: The tests read and extract packages without installing them. Check first installs and upgrades on a disposable Mac or VM.

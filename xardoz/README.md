@@ -2,9 +2,10 @@
 
 `xardoz` reads and writes XAR containers. The writer produces the outer
 archive of an unsigned macOS Installer component package. The reader opens
-a XAR, including Apple `.xip` files, and decodes stored, zlib and bzip2
-members. It uses only the Go standard library and runs on Linux and macOS
-without cgo or native XAR tools.
+a XAR, including Apple `.xip` files and macOS `.pkg` installers, and decodes
+stored, zlib and bzip2 members. Nested names such as `app.pkg/PackageInfo`
+are listed with slash-separated paths. It uses only the Go standard library
+and runs on Linux and macOS without cgo or native XAR tools.
 
 ## Write a package
 
@@ -29,6 +30,27 @@ files as members, and fails if a member's size changes while it is copied.
 It checks the files and the bytes it writes, not the internal BOM, XML or
 CPIO formats. Use [Crate](../README.md) to generate those members from an
 app, directory or binary.
+
+## Read an archive
+
+`Open(name)` reads a host file. `OpenReaderAt(r)` reads a XAR from memory
+or another `ReaderAt`, which Crate uses for a `.pkg` stored inside a disk
+image. `Files` and `Lookup` expose the table of contents. `ReadFile` and
+`Open` decode a member and check its SHA-1 checksums when the stream is
+fully consumed. `StoredReaderAt` returns the stored bytes of an
+uncompressed member.
+
+```go
+a, err := xardoz.Open("Vendor.pkg")
+if err != nil {
+    return err
+}
+defer a.Close()
+info, err := a.ReadFile("PackageInfo")
+```
+
+A distribution package also has a `Distribution` member and nested
+component directories. The reader does not verify Installer signatures.
 
 ## Stream the payload
 
