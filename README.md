@@ -36,7 +36,17 @@ GOOS=darwin GOARCH=amd64 go build -o crate-darwin-amd64
 ### Disk images, XIP and AEA archives
 
 `crate ls`, `crate extract`, `crate version` and `crate verify` read a UDIF image, Apple `.xip` or signed `.aea` in process.
-`--app` and JSON `src` values accept the same paths:
+`--app`, `--binary`, `--file` and JSON `src` values accept the same paths.
+An `http://` or `https://` URL is downloaded once to a temp file, then opened like a local archive. The download is deleted when the command finishes unless `--save` keeps a copy.
+`--save` uses the `Content-Disposition` filename, the URL basename, or `{id}-{version}` plus the sniffed extension. `--save=PATH` writes that file. `--save` on a local filespec is an error.
+`-trace` or `--trace` prints fetches, archive opens and build steps to stderr.
+
+```bash
+crate -trace build --app https://example.com/App.dmg
+crate build --app https://example.com/App.dmg --save
+crate ls https://example.com/App.dmg
+crate extract "https://example.com/App.dmg:App.app" ./out
+```
 
 ```bash
 crate ls GoogleChrome.dmg
@@ -108,6 +118,8 @@ crate build --app /Applications==./MyApp.app --inputdir /Library==./Library --fi
 - `--min-os-version`: Records `minimumSystemVersion` in PackageInfo, as `pkgbuild --min-os-version` does. With `pbzx` it defaults to `12.0`.
 - `--config`: Read packages from a JSON manifest (see below).
 - `--write`: Write the nested JSON manifest to stdout and do not build. `--write=crate.json` writes that file instead.
+- `--save`: Keep a URL download. `--save=PATH` writes that file. Also accepted by `ls`, `extract`, `version` and `verify`.
+- `--trace`: Print fetches, archive opens and build steps to stderr. The global `-trace` flag does the same.
 
 Install behaviour, recorded in PackageInfo. The defaults match `pkgbuild`:
 
@@ -159,7 +171,8 @@ JSON `src` values use the same image syntax:
 builds every package. `--id` builds only that package, and other flags then
 override its settings. Source keys take a string, an object, or an array of
 those. Relative source, `scripts` and `output` paths are resolved from the
-manifest's directory. A `dest==src` value resolves only the host `src` side.
+manifest's directory. An `http://` or `https://` `src` is left unchanged.
+A `dest==src` value resolves only the host `src` side.
 An omitted `output` becomes `{id}-{version}.pkg` beside the manifest. Keys
 beginning with `$` are ignored, so `$comment` can hold notes. The package id
 is the object key; a nested `"id"` is rejected.
@@ -414,7 +427,9 @@ make test-compat-linux  # also generate packages in an offline Linux container
 xardoz) to a fixed standard-library import allowlist with no dependencies,
 cgo, `unsafe`, assembly, `init` functions or `go:generate`/`go:embed`/`go:linkname`
 directives. It limits the main module to the standard library and those five
-modules, with `unsafe` only in the xattr and symlink syscall files. It also
+modules, with `unsafe` only in the xattr and symlink syscall files.
+URL fetches use `net/http` and `net/url` in the main module; the archive
+libraries stay offline. Tests may use `net/http/httptest`. It also
 requires every file in the repository to be UTF-8 text with no binary
 fixtures and no hidden bidirectional or zero-width characters. A new import
 or exception is a reviewed edit to that file.

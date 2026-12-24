@@ -30,6 +30,12 @@ func SplitXIP(src string) (archive, inner string, ok bool) {
 	if src == "" {
 		return "", "", false
 	}
+	if raw, inner, ok := SplitRemote(src); ok {
+		if remoteExt(raw) == ".xip" {
+			return raw, inner, true
+		}
+		return "", "", false
+	}
 	if IsXIP(src) {
 		return src, "", true
 	}
@@ -123,6 +129,7 @@ func openXIP(name string, spill bool) (*XIP, error) {
 		_ = x.Close()
 		return nil, err
 	}
+	Tracef("open xip %s entries=%d spill=%v", name, len(x.entries), spill)
 	return x, nil
 }
 
@@ -164,6 +171,7 @@ func (x *XIP) spillLocked() error {
 	if x.xar == nil {
 		return fmt.Errorf("%s: archive is closed", x.path)
 	}
+	Tracef("spill xip start %s", x.path)
 	rc, err := x.xar.Open("Content")
 	if err != nil {
 		return err
@@ -190,6 +198,7 @@ func (x *XIP) spillLocked() error {
 	}
 	x.payload, x.payloadPath = f, f.Name()
 	x.cache, x.order = nil, nil
+	Tracef("spill xip finish %s bytes=%d", x.path, n)
 	return nil
 }
 
@@ -210,6 +219,7 @@ func (x *XIP) load(spill bool) error {
 	}
 	var r io.Reader = pr
 	if spill {
+		Tracef("spill xip start %s", x.path)
 		f, err := os.CreateTemp("", "crate-xip-*")
 		if err != nil {
 			rc.Close()
@@ -252,6 +262,9 @@ func (x *XIP) load(spill bool) error {
 	}
 	if x.starts[len(chunks)] != x.decoded {
 		return fmt.Errorf("%s: chunk table covers %d bytes, decoded %d", x.path, x.starts[len(chunks)], x.decoded)
+	}
+	if spill {
+		Tracef("spill xip finish %s bytes=%d", x.path, x.decoded)
 	}
 	return nil
 }

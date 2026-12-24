@@ -2,6 +2,7 @@ package main
 
 import (
 	"crate/internal/cmd"
+	"crate/internal/pkg"
 	"flag"
 	"fmt"
 	"os"
@@ -16,12 +17,14 @@ func main() {
 	var (
 		showVersion bool
 		help        bool
+		trace       bool
 	)
 
 	flag.BoolVar(&showVersion, "version", false, "Show version information")
 	flag.BoolVar(&showVersion, "v", false, "Show version information (shorthand)")
 	flag.BoolVar(&help, "help", false, "Show help information")
 	flag.BoolVar(&help, "h", false, "Show help information (shorthand)")
+	flag.BoolVar(&trace, "trace", false, "Print fetches, archive opens and build steps")
 
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "Usage: %s [OPTIONS] COMMAND [ARGS...]\n\n", name)
@@ -37,9 +40,13 @@ func main() {
 		fmt.Fprintf(os.Stderr, "  %s build --inputdir ./app --output app.pkg --id com.example.app\n", name)
 		fmt.Fprintf(os.Stderr, "  %s build --binary ./myapp --output myapp.pkg --id com.example.myapp\n", name)
 		fmt.Fprintf(os.Stderr, "  %s --version\n", name)
+		fmt.Fprintf(os.Stderr, "  %s -trace build --app https://example.com/App.dmg\n", name)
 	}
 
 	flag.Parse()
+	if trace {
+		pkg.SetTrace(true)
+	}
 
 	if showVersion {
 		fmt.Printf("%s version %s\n", name, version)

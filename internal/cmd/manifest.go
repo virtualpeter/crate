@@ -305,7 +305,7 @@ func resolveSourceValue(base, key string, value any) any {
 		for k, item := range v {
 			out[k] = item
 		}
-		if src, ok := out["src"].(string); ok && src != "" && !filepath.IsAbs(src) {
+		if src, ok := out["src"].(string); ok && src != "" && !pkg.IsRemote(src) && !filepath.IsAbs(src) {
 			out["src"] = filepath.Join(base, src)
 		}
 		return out
@@ -330,12 +330,12 @@ func resolveSettingPath(base, key, value string) string {
 func resolveSourcePath(base, value string) string {
 	dest, src, hasDest := strings.Cut(value, "==")
 	if !hasDest {
-		if !filepath.IsAbs(value) {
-			return filepath.Join(base, value)
+		if pkg.IsRemote(value) || filepath.IsAbs(value) {
+			return value
 		}
-		return value
+		return filepath.Join(base, value)
 	}
-	if src != "" && !filepath.IsAbs(src) {
+	if src != "" && !pkg.IsRemote(src) && !filepath.IsAbs(src) {
 		src = filepath.Join(base, src)
 	}
 	return dest + "==" + src

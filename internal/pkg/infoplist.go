@@ -45,6 +45,17 @@ func ParseInfoPlist(appPath string) (BundleInfo, error) {
 }
 
 func parseInfoPlist(appPath string, sess *ArchiveSession) (BundleInfo, error) {
+	if sess == nil && IsRemote(appPath) {
+		sess = NewArchiveSession()
+		defer sess.Close()
+	}
+	if sess != nil {
+		resolved, err := sess.Resolve(appPath)
+		if err != nil {
+			return BundleInfo{}, err
+		}
+		appPath = resolved
+	}
 	if image, inner, ok := SplitXIP(appPath); ok {
 		return parseXIPInfoPlist(image, inner, sess)
 	}

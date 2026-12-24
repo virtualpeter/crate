@@ -90,12 +90,21 @@ func resolveAssembledSession(sources []Source, sess *ArchiveSession) ([]Source, 
 		if s.Src == "" {
 			return nil, fmt.Errorf("%s source is missing a path", s.Kind)
 		}
+		orig := s.Src
 		if s.Kind == SourceApp {
 			resolved, err := resolveAppSourceSession(s.Src, sess)
 			if err != nil {
 				return nil, err
 			}
 			s.Src = resolved
+		} else if sess != nil {
+			resolved, err := sess.Resolve(s.Src)
+			if err != nil {
+				return nil, err
+			}
+			s.Src = resolved
+		} else if IsRemote(s.Src) {
+			return nil, fmt.Errorf("%s: URL source needs an open session", s.Src)
 		}
 		dest := s.Dest
 		if dest == "" {
@@ -125,7 +134,13 @@ func resolveAssembledSession(sources []Source, sess *ArchiveSession) ([]Source, 
 			}
 		case SourceBinary, SourceFile:
 			if strings.HasSuffix(cleaned, "/") {
-				cleaned = path.Join(cleaned, filepath.Base(s.Src))
+				base := filepath.Base(s.Src)
+				if sess != nil {
+					base = sess.sourceBase(orig)
+				} else if IsRemote(orig) {
+					base = RemoteBase(orig)
+				}
+				cleaned = path.Join(cleaned, base)
 			}
 		case SourceInputDir:
 			cleaned = strings.TrimSuffix(cleaned, "/")

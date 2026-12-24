@@ -120,6 +120,30 @@ func build(config BuildConfig, stats *BuildStats, sess *ArchiveSession) error {
 	if err != nil {
 		return err
 	}
+	origBinary := ""
+	for i, src := range sources {
+		if src.Kind == SourceBinary {
+			origBinary = src.Src
+		}
+		local, err := sess.Resolve(src.Src)
+		if err != nil {
+			return fmt.Errorf("failed to read %s: %w", src.Src, err)
+		}
+		sources[i].Src = local
+		if local != src.Src {
+			Tracef("source %s -> %s", src.Src, local)
+		}
+	}
+	if compat && sources[0].Kind == SourceBinary && config.BinaryPath == "" {
+		config.BinaryPath = sess.sourceBase(origBinary)
+	}
+	if config.App != "" {
+		if local, err := sess.Resolve(config.App); err != nil {
+			return err
+		} else {
+			config.App = local
+		}
+	}
 	pbzx, minOS, err := resolveCompression(config)
 	if err != nil {
 		return err
@@ -128,6 +152,7 @@ func build(config BuildConfig, stats *BuildStats, sess *ArchiveSession) error {
 		return err
 	}
 
+	Tracef("build walk sources=%d", len(sources))
 	var m *manifest
 	if compat {
 		switch sources[0].Kind {
@@ -148,14 +173,17 @@ func build(config BuildConfig, stats *BuildStats, sess *ArchiveSession) error {
 	if err != nil {
 		return fmt.Errorf("failed to read package contents: %w", err)
 	}
+	Tracef("build walk done entries=%d", len(m.nodes))
 	if err := m.applyMetadata(config, sources); err != nil {
 		return fmt.Errorf("failed to apply metadata: %w", err)
 	}
 	if !config.NoXattrs {
+		Tracef("build sidecars")
 		if err := m.attachSidecars(); err != nil {
 			return fmt.Errorf("failed to read extended attributes: %w", err)
 		}
 	}
+	Tracef("build bundles")
 	bundles, err := m.bundles()
 	if err != nil {
 		return fmt.Errorf("failed to find bundles: %w", err)
@@ -237,6 +265,7 @@ func build(config BuildConfig, stats *BuildStats, sess *ArchiveSession) error {
 		stats.Compression = "pbzx"
 	}
 	payload := func(w io.Writer) error {
+		Tracef("build payload compression=%s entries=%d", stats.Compression, len(m.nodes))
 		counter := &countWriter{w: w}
 		defer func() { stats.PayloadBytes = counter.n }()
 		if err := m.writePayloadAs(counter, mkbom == "", pbzx); err != nil {
@@ -270,6 +299,7 @@ func build(config BuildConfig, stats *BuildStats, sess *ArchiveSession) error {
 	if err != nil {
 		return fmt.Errorf("failed to create XAR archive: %w", err)
 	}
+	Tracef("build xar %s", config.OutputPath)
 	return nil
 }
 

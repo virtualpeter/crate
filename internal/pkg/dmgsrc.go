@@ -16,6 +16,13 @@ func SplitDMG(src string) (image, inner string, ok bool) {
 	if src == "" {
 		return "", "", false
 	}
+	if raw, inner, ok := SplitRemote(src); ok {
+		ext := remoteExt(raw)
+		if ext == ".dmg" || ext == ".img" || ext == ".udif" || ext == "" {
+			return raw, inner, true
+		}
+		return "", "", false
+	}
 	if koly.IsImage(src) {
 		return src, "", true
 	}
@@ -53,6 +60,7 @@ func (c *dmgCache) volume(image string) (*koly.Volume, error) {
 	if v, ok := c.vols[image]; ok {
 		return v, nil
 	}
+	Tracef("open dmg %s", image)
 	img, err := koly.Open(image)
 	if err != nil {
 		return nil, err
@@ -62,6 +70,7 @@ func (c *dmgCache) volume(image string) (*koly.Volume, error) {
 		img.Close()
 		return nil, err
 	}
+	Tracef("open dmg %s volume ready", image)
 	st, err := os.Stat(image)
 	if err != nil {
 		img.Close()
@@ -107,6 +116,15 @@ func resolveAppSource(src string) (string, error) {
 }
 
 func resolveAppSourceSession(src string, sess *ArchiveSession) (string, error) {
+	if sess != nil {
+		resolved, err := sess.Resolve(src)
+		if err != nil {
+			return "", err
+		}
+		src = resolved
+	} else if IsRemote(src) {
+		return "", fmt.Errorf("%s: URL source needs an open session", src)
+	}
 	image, inner, ok := SplitArchive(src)
 	if !ok {
 		return src, nil
@@ -188,11 +206,21 @@ func resolveAppSourceIfAppSession(src string, sess *ArchiveSession) (string, err
 }
 
 func dmgBase(src string) string {
-	_, inner, ok := SplitArchive(src)
+	image, inner, ok := SplitArchive(src)
 	if !ok {
+		if IsRemote(src) {
+			if base := remoteBase(src); base != "" {
+				return base
+			}
+		}
 		return filepath.Base(src)
 	}
 	if inner == "" {
+		if IsRemote(image) {
+			if base := remoteBase(image); base != "" {
+				return base
+			}
+		}
 		return filepath.Base(src)
 	}
 	return path.Base(inner)

@@ -75,6 +75,7 @@ func (m *manifest) walkAEA(archive, inner, prefix string, filter bool) error {
 	if err != nil {
 		return err
 	}
+	Tracef("spill aea %s", archive)
 	if err := a.Spill(); err != nil {
 		return err
 	}
@@ -159,7 +160,12 @@ func (m *manifest) walkAEA(archive, inner, prefix string, filter bool) error {
 		}
 		return nil
 	}
-	return walk(root, prefix)
+	before := len(m.nodes)
+	if err := walk(root, prefix); err != nil {
+		return err
+	}
+	Tracef("walk aea %s entries=%d", archive, len(m.nodes)-before)
+	return nil
 }
 
 func readAEAFile(n node) ([]byte, error) {

@@ -16,6 +16,12 @@ func SplitAEA(src string) (archive, inner string, ok bool) {
 	if src == "" {
 		return "", "", false
 	}
+	if raw, inner, ok := SplitRemote(src); ok {
+		if remoteExt(raw) == ".aea" {
+			return raw, inner, true
+		}
+		return "", "", false
+	}
 	if IsAEA(src) {
 		return src, "", true
 	}
@@ -40,13 +46,25 @@ type AEAInfo = aea.Info
 // OpenAEA verifies path and indexes its Apple Archive payload without
 // writing it to disk.
 func OpenAEA(name string) (*AEA, error) {
-	return aea.Open(name)
+	a, err := aea.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	Tracef("open aea %s", name)
+	return a, nil
 }
 
 // OpenAEASpill indexes name and writes the decoded payload to a temp file
 // during that same pass. Close removes the temp file.
 func OpenAEASpill(name string) (*AEA, error) {
-	return aea.OpenSpill(name)
+	Tracef("spill aea start %s", name)
+	a, err := aea.OpenSpill(name)
+	if err != nil {
+		return nil, err
+	}
+	Tracef("spill aea finish %s", name)
+	Tracef("open aea %s spill=true", name)
+	return a, nil
 }
 
 // WriteSampleAEA writes a tiny generated .aea containing Sample.app.

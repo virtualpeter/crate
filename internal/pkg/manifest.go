@@ -125,7 +125,8 @@ func (m *manifest) walk(src, prefix string, filter bool) error {
 			groups[inode{n.dev, n.ino}] = n.group
 		}
 	}
-	return filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
+	before := len(m.nodes)
+	err := filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -164,6 +165,11 @@ func (m *manifest) walk(src, prefix string, filter bool) error {
 		m.add(n)
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	Tracef("walk %s entries=%d", src, len(m.nodes)-before)
+	return nil
 }
 
 // scanDirectory describes a directory installed in place, like pkgbuild
@@ -631,6 +637,7 @@ func (m *manifest) writePayloadAs(out io.Writer, checksums, usePbzx bool) error 
 	if err != nil {
 		return err
 	}
+	Tracef("payload entries=%d", len(m.nodes))
 	_, err = c1p0.WritePackageArchive(z, entries, func(i int) (io.ReadCloser, error) {
 		owner := m.first(i)
 		return m.open(i, owner, checksums && !m.summed[owner])

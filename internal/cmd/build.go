@@ -64,7 +64,7 @@ func defaultSettings() settings {
 }
 
 // BuildCommand handles the build subcommand
-func BuildCommand(args []string) error {
+func BuildCommand(args []string) (err error) {
 	fs := flag.NewFlagSet("build", flag.ExitOnError)
 	var (
 		apps            stringList
@@ -90,12 +90,15 @@ func BuildCommand(args []string) error {
 		strictID        = fs.Bool("strict-identifier", true, "Only replace an app at the install path with the same bundle identifier (BundleHasStrictIdentifier)")
 		configPath      = fs.String("config", "", "JSON manifest of packages nested by id; --id selects one package")
 		write           writeFlag
+		save            saveFlag
+		trace           = fs.Bool("trace", false, "Print fetches, archive opens and build steps")
 	)
 	fs.Var(&apps, "app", "macOS bundle, optionally dest==src; repeatable (reads Info.plist when it is the only --app)")
 	fs.Var(&dirs, "inputdir", "Directory whose contents are installed, optionally dest==src; repeatable")
 	fs.Var(&bins, "binary", "Single binary file, optionally dest==src; repeatable")
 	fs.Var(&files, "file", "File or symlink as dest==src; repeatable")
 	fs.Var(&write, "write", "Write nested JSON config to stdout, or --write=PATH to a file; does not build")
+	fs.Var(&save, "save", "Keep a URL download; --save=PATH writes that file")
 
 	fs.Usage = func() {
 		fmt.Fprintf(os.Stderr, "Usage: crate build [OPTIONS]\n\n")
@@ -117,6 +120,9 @@ func BuildCommand(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if *trace {
+		pkg.SetTrace(true)
+	}
 	cli := defaultSettings()
 	cli.apps, cli.dirs, cli.bins, cli.files = cliSources(apps), cliSources(dirs), cliSources(bins), cliSources(files)
 	cli.output, cli.version, cli.location, cli.binaryPath, cli.scripts = *output, *version, *installLocation, *binaryPath, *scripts
@@ -129,7 +135,6 @@ func BuildCommand(args []string) error {
 	var packages []configPackage
 	configBase := ""
 	if *configPath != "" {
-		var err error
 		packages, configBase, err = loadConfig(*configPath)
 		if err != nil {
 			return err
@@ -137,8 +142,14 @@ func BuildCommand(args []string) error {
 	}
 
 	sess := pkg.NewArchiveSession()
-	defer sess.Close()
-	jobs, err := planJobs(*configPath, *identifier, cli, packages, configBase, write.set, sess)
+	sess.SetSave(pkg.SaveOption{Set: save.set, Path: save.path})
+	defer func() {
+		if ferr := sess.Finish(); ferr != nil && err == nil {
+			err = ferr
+		}
+	}()
+	var jobs []job
+	jobs, err = planJobs(*configPath, *identifier, cli, packages, configBase, write.set, sess)
 	if err != nil {
 		return err
 	}
@@ -156,6 +167,7 @@ func BuildCommand(args []string) error {
 			return fmt.Errorf("packages %s and %s both write %s", prev, job.id, job.output)
 		}
 		seenOut[job.output] = job.id
+		sess.SetPackageName(job.id, job.settings.version)
 		if err := buildJob(job, sess); err != nil {
 			return err
 		}
@@ -232,7 +244,7 @@ func planJobs(configPath, identifier string, cli settings, packages []configPack
 func rejectPackageFlags(cli settings) error {
 	for name := range cli.set {
 		switch name {
-		case "config", "write":
+		case "config", "write", "save", "trace":
 		default:
 			return fmt.Errorf("--%s cannot be used with a multi-package --config unless --id selects one package", name)
 		}
@@ -526,19 +538,23 @@ func buildJob(j job, sess *pkg.ArchiveSession) error {
 			if !s.set["location"] {
 				s.location = "/usr/local/bin"
 			}
-			binaryAbs, err := filepath.Abs(sources[0].Src)
-			if err != nil {
-				return fmt.Errorf("invalid binary path: %w", err)
+			if pkg.IsRemote(sources[0].Src) {
+				config.BinaryPath = pkg.RemoteBase(sources[0].Src)
+			} else {
+				binaryAbs, err := filepath.Abs(sources[0].Src)
+				if err != nil {
+					return fmt.Errorf("invalid binary path: %w", err)
+				}
+				info, err := os.Stat(binaryAbs)
+				if err != nil {
+					return fmt.Errorf("binary file does not exist: %w", err)
+				}
+				if info.IsDir() {
+					return fmt.Errorf("--binary must be a file, not a directory (use --inputdir for directories)")
+				}
+				config.Sources[0].Src = binaryAbs
+				config.BinaryPath = filepath.Base(binaryAbs)
 			}
-			info, err := os.Stat(binaryAbs)
-			if err != nil {
-				return fmt.Errorf("binary file does not exist: %w", err)
-			}
-			if info.IsDir() {
-				return fmt.Errorf("--binary must be a file, not a directory (use --inputdir for directories)")
-			}
-			config.Sources[0].Src = binaryAbs
-			config.BinaryPath = filepath.Base(binaryAbs)
 			if s.binaryPath != "" {
 				config.BinaryPath = s.binaryPath
 			}
@@ -723,6 +739,9 @@ func cloneSet(set map[string]bool) map[string]bool {
 }
 
 func appSource(path string) (string, error) {
+	if pkg.IsRemote(path) {
+		return path, nil
+	}
 	if image, inner, ok := pkg.SplitArchive(path); ok {
 		abs, err := filepath.Abs(image)
 		if err != nil {
@@ -737,6 +756,9 @@ func appSource(path string) (string, error) {
 }
 
 func absSource(path string) (string, error) {
+	if pkg.IsRemote(path) {
+		return path, nil
+	}
 	if image, inner, ok := pkg.SplitArchive(path); ok {
 		abs, err := filepath.Abs(image)
 		if err != nil {

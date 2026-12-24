@@ -100,7 +100,12 @@ func (m *manifest) walkDMG(image, inner, prefix string, filter bool) error {
 		}
 		return nil
 	}
-	return walk(root, prefix)
+	before := len(m.nodes)
+	if err := walk(root, prefix); err != nil {
+		return err
+	}
+	Tracef("walk dmg %s entries=%d", image, len(m.nodes)-before)
+	return nil
 }
 
 func pathJoinVol(inner, sub, file string) string {

@@ -13,90 +13,138 @@ import (
 )
 
 func VersionCommand(args []string) error {
-	if len(args) != 1 {
-		return fmt.Errorf("usage: crate version Image.dmg[:App.app]")
-	}
-	ver, err := pkg.AppVersion(args[0])
+	cli, err := parseArchiveCLI("version", args)
 	if err != nil {
 		return err
 	}
-	fmt.Println(ver)
-	return nil
+	if err := needArgs("version Image.dmg[:App.app]", cli.args, 1, 1); err != nil {
+		return err
+	}
+	return withArchiveSession(cli, func(sess *pkg.ArchiveSession) error {
+		local, err := resolveCLIArg(sess, cli.args[0])
+		if err != nil {
+			return err
+		}
+		ver, err := pkg.AppVersion(local)
+		if err != nil {
+			return err
+		}
+		fmt.Println(ver)
+		return nil
+	})
 }
 
 func VerifyCommand(args []string) error {
-	if len(args) != 1 {
-		return fmt.Errorf("usage: crate verify Image.dmg")
-	}
-	if _, _, ok := pkg.SplitXIP(args[0]); ok {
-		x, _, err := openXIPArgSpill(args[0], true)
-		if err != nil {
-			return err
-		}
-		defer x.Close()
-		return x.Verify()
-	}
-	if _, _, ok := pkg.SplitAEA(args[0]); ok {
-		a, _, err := openAEAArgSpill(args[0], true)
-		if err != nil {
-			return err
-		}
-		defer a.Close()
-		return a.Verify()
-	}
-	image, _, err := openDMGArg(args[0])
+	cli, err := parseArchiveCLI("verify", args)
 	if err != nil {
 		return err
 	}
-	defer image.Close()
-	return image.Verify()
+	if err := needArgs("verify Image.dmg", cli.args, 1, 1); err != nil {
+		return err
+	}
+	return withArchiveSession(cli, func(sess *pkg.ArchiveSession) error {
+		local, err := resolveCLIArg(sess, cli.args[0])
+		if err != nil {
+			return err
+		}
+		if _, _, ok := pkg.SplitXIP(local); ok {
+			x, _, err := openXIPArgSpill(local, true)
+			if err != nil {
+				return err
+			}
+			defer x.Close()
+			return x.Verify()
+		}
+		if _, _, ok := pkg.SplitAEA(local); ok {
+			a, _, err := openAEAArgSpill(local, true)
+			if err != nil {
+				return err
+			}
+			defer a.Close()
+			return a.Verify()
+		}
+		image, _, err := openDMGArg(local)
+		if err != nil {
+			return err
+		}
+		defer image.Close()
+		return image.Verify()
+	})
 }
 
 func ListCommand(args []string) error {
-	if len(args) != 1 {
-		return fmt.Errorf("usage: crate ls Image.dmg[:path]")
+	cli, err := parseArchiveCLI("ls", args)
+	if err != nil {
+		return err
 	}
-	if _, _, ok := pkg.SplitXIP(args[0]); ok {
-		x, inner, err := openXIPArg(args[0])
+	if err := needArgs("ls Image.dmg[:path]", cli.args, 1, 1); err != nil {
+		return err
+	}
+	return withArchiveSession(cli, func(sess *pkg.ArchiveSession) error {
+		local, err := resolveCLIArg(sess, cli.args[0])
 		if err != nil {
 			return err
 		}
-		defer x.Close()
+		if _, _, ok := pkg.SplitXIP(local); ok {
+			x, inner, err := openXIPArg(local)
+			if err != nil {
+				return err
+			}
+			defer x.Close()
+			root := "/"
+			if inner != "" {
+				root = "/" + strings.TrimPrefix(inner, "/")
+			}
+			return listXIP(x, root)
+		}
+		if _, _, ok := pkg.SplitAEA(local); ok {
+			a, inner, err := openAEAArg(local)
+			if err != nil {
+				return err
+			}
+			defer a.Close()
+			root := "/"
+			if inner != "" {
+				root = "/" + strings.TrimPrefix(inner, "/")
+			}
+			return listAEA(a, root)
+		}
+		image, inner, err := openDMGArg(local)
+		if err != nil {
+			return err
+		}
+		defer image.Close()
+		vol, err := image.Volume()
+		if err != nil {
+			return err
+		}
 		root := "/"
 		if inner != "" {
 			root = "/" + strings.TrimPrefix(inner, "/")
 		}
-		return listXIP(x, root)
-	}
-	if _, _, ok := pkg.SplitAEA(args[0]); ok {
-		a, inner, err := openAEAArg(args[0])
-		if err != nil {
-			return err
-		}
-		defer a.Close()
-		root := "/"
-		if inner != "" {
-			root = "/" + strings.TrimPrefix(inner, "/")
-		}
-		return listAEA(a, root)
-	}
-	image, inner, err := openDMGArg(args[0])
-	if err != nil {
-		return err
-	}
-	defer image.Close()
-	vol, err := image.Volume()
-	if err != nil {
-		return err
-	}
-	root := "/"
-	if inner != "" {
-		root = "/" + strings.TrimPrefix(inner, "/")
-	}
-	return listVolume(vol, root)
+		return listVolume(vol, root)
+	})
 }
 
 func ExtractCommand(args []string) error {
+	cli, err := parseArchiveCLI("extract", args)
+	if err != nil {
+		return err
+	}
+	if err := needArgs("extract Image.dmg[:path] [dest]", cli.args, 1, 2); err != nil {
+		return err
+	}
+	return withArchiveSession(cli, func(sess *pkg.ArchiveSession) error {
+		return extractResolved(sess, cli.args)
+	})
+}
+
+func extractResolved(sess *pkg.ArchiveSession, args []string) error {
+	local, err := resolveCLIArg(sess, args[0])
+	if err != nil {
+		return err
+	}
+	args = append([]string{local}, args[1:]...)
 	if len(args) < 1 || len(args) > 2 {
 		return fmt.Errorf("usage: crate extract Image.dmg[:path] [dest]")
 	}
@@ -192,6 +240,7 @@ func openDMGArg(arg string) (*koly.Image, string, error) {
 	if !ok {
 		return nil, "", fmt.Errorf("%s: not a disk image", arg)
 	}
+	pkg.Tracef("open dmg %s", imagePath)
 	img, err := koly.Open(imagePath)
 	return img, inner, err
 }

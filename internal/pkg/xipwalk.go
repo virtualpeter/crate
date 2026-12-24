@@ -76,6 +76,7 @@ func (m *manifest) walkXIP(archive, inner, prefix string, filter bool) error {
 	if err != nil {
 		return err
 	}
+	Tracef("spill xip %s", archive)
 	if err := x.Spill(); err != nil {
 		return err
 	}
@@ -163,7 +164,12 @@ func (m *manifest) walkXIP(archive, inner, prefix string, filter bool) error {
 		}
 		return nil
 	}
-	return walk(root, prefix)
+	before := len(m.nodes)
+	if err := walk(root, prefix); err != nil {
+		return err
+	}
+	Tracef("walk xip %s entries=%d", archive, len(m.nodes)-before)
+	return nil
 }
 
 func xipDev(archive string) uint64 {
